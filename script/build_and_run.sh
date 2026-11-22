@@ -13,7 +13,7 @@ expected_requirement="${TOUCH_BAR_LAB_SIGNING_REQUIREMENT:-}"
 if [[ -z "$expected_requirement" && -f "$root/.signing-requirement" ]]; then
   expected_requirement="$(<"$root/.signing-requirement")"
 fi
-build_number="${TOUCH_BAR_LAB_BUILD_NUMBER:-20}"
+build_number="${TOUCH_BAR_LAB_BUILD_NUMBER:-22}"
 protocol="$root/protocol"
 if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
   echo "TOUCH_BAR_LAB_BUILD_NUMBER must be an integer." >&2
@@ -26,9 +26,10 @@ bundle="$stage/Touch Bar Lab.app"
 mkdir -p "$bundle/Contents/MacOS"
 cd "$root"
 xcrun clang -mmacosx-version-min=13.0 -c "$protocol/touchbar_cast.c" -o "$work/touchbar_cast.o"
+xcrun clang -mmacosx-version-min=13.0 -O2 -c src/CompactStrip.c -o "$work/CompactStrip.o"
 xcrun clang -mmacosx-version-min=13.0 -I"$protocol" -fobjc-arc -Wno-deprecated-declarations -c src/DFRMirror.m -o "$work/DFRMirror.o"
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -O -Xcc "-I$protocol" -import-objc-header src/DFRMirror.h \
-  src/main.swift src/DockLayout.swift src/PassportUSBCast.swift "$work/DFRMirror.o" "$work/touchbar_cast.o" \
+  src/main.swift src/DockLayout.swift src/PassportUSBCast.swift "$work/DFRMirror.o" "$work/CompactStrip.o" "$work/touchbar_cast.o" \
   -framework AppKit -framework CoreGraphics -framework IOKit \
   -framework ImageIO -framework QuartzCore -framework SwiftUI -o "$work/TouchBarLab"
 cp "$work/TouchBarLab" "$bundle/Contents/MacOS/TouchBarLab"

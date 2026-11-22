@@ -222,6 +222,12 @@ final class HoverStripView: NSView {
                                         : CGSize(width: length, height: thickness)
     }
 
+    static func compactedLength(_ length: CGFloat, ratio: CGFloat) -> CGFloat {
+        let content = max(0, length - 2 * padding)
+        // Keep room for the existing window controls when only one key is visible.
+        return min(length, max(76, ceil(content * ratio + 2 * padding)))
+    }
+
     func updateBackground() {
         let background = orientation == .dock ? dockBackground : .black
         let glassEnabled = background == .liquidGlass && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
@@ -372,6 +378,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = makePanel(for: mirrorView, title: "Touch Bar Lab", frame: fittedWindow(on: screen))
 
         mirrorView.setAccessibilityLabel("系统 Touch Bar")
+        mirrorView.compactLayoutChanged = { [weak self] in self?.resizeForTouchBarContent() }
 
         statusButton.target = self
         statusButton.action = #selector(handleStatusButton)
@@ -449,6 +456,8 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dockTimer = nil
             mirrorView.setDockPartner(nil)
             rightPanel?.orderOut(nil)
+            panel.alphaValue = 1
+            panel.ignoresMouseEvents = false
             if let screen = panel.screen ?? NSScreen.main {
                 panel.setFrame(fittedWindow(on: screen.visibleFrame), display: true)
             }
@@ -469,8 +478,28 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                        limit: HoverStripView.horizontalLength / 2) { width in
             HoverStripView.size(forLength: width, orientation: .dock).height
         }
-        if panel.frame != frames.left { panel.setFrame(frames.left, display: true) }
-        if rightPanel.frame != frames.right { rightPanel.setFrame(frames.right, display: true) }
+        func apply(_ original: CGRect, to window: LabPanel, ratio: CGFloat, left: Bool) {
+            let width = HoverStripView.compactedLength(original.width, ratio: ratio)
+            let frame = CGRect(x: left ? original.maxX - width : original.minX, y: original.minY,
+                               width: width, height: original.height)
+            if window.frame != frame { window.setFrame(frame, display: true) }
+            let empty = ratio == 0
+            window.alphaValue = empty ? 0 : 1
+            window.ignoresMouseEvents = empty
+        }
+        apply(frames.left, to: panel, ratio: mirrorView.compactLengthRatio, left: true)
+        apply(frames.right, to: rightPanel, ratio: rightMirror.compactLengthRatio, left: false)
+    }
+
+    private func resizeForTouchBarContent() {
+        guard let panel, panel.isVisible, !screenIsAsleep else { return }
+        if orientation == .dock {
+            positionDockWindows()
+        } else if orientation != .passport, let screen = panel.screen ?? NSScreen.main {
+            let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+            let frame = fittedWindow(on: screen.visibleFrame, centeredAt: center)
+            if panel.frame != frame { panel.setFrame(frame, display: true) }
+        }
     }
 
     private func syncDockWindows() {
@@ -505,7 +534,9 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let scale = max(0.1, min(expanded ? 1.5 : 1, fit))
             size = CGSize(width: screen.width * scale + clearance, height: screen.height * scale)
         } else {
-            size = HoverStripView.size(forLength: length, orientation: orientation)
+            let full = HoverStripView.size(forLength: length, orientation: orientation)
+            let compact = HoverStripView.compactedLength(length, ratio: mirrorView.compactLengthRatio)
+            size = vertical ? CGSize(width: full.width, height: compact) : CGSize(width: compact, height: full.height)
         }
         let origin: CGPoint
         if let center {

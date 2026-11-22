@@ -74,5 +74,30 @@ int main(void) {
     assert(packet.row == 1 && packet.rows == 3);
     assert(touchbar_cast_unpack(packet.pixels, packet.pixel_bytes, expanded, TOUCHBAR_CAST_COLOR_BAND_BYTES));
     assert(!memcmp(rgb565, expanded, TOUCHBAR_CAST_COLOR_BAND_BYTES));
+
+    length = touchbar_cast_encode(TOUCHBAR_CAST_HELLO_PIPE, NULL, wire, sizeof wire);
+    assert(feed(wire, length, &packet) == 1 && packet.kind == TOUCHBAR_CAST_HELLO_PIPE);
+    uint8_t previous[sizeof rgb565];
+    memcpy(previous, rgb565, sizeof previous);
+    uint8_t column = 0, columns = 0;
+    assert(!touchbar_cast_dirty_span(rgb565, previous, 16, &column, &columns));
+    rgb565[2 * 237] ^= 0xf8;
+    rgb565[TOUCHBAR_CAST_COLOR_STRIDE + 2 * 239 + 1] ^= 0x1f;
+    assert(touchbar_cast_dirty_span(rgb565, previous, 2, &column, &columns));
+    assert(column == 236 && columns == 4);
+    length = touchbar_cast_encode_region(0xffff, 318, 2, column, columns, rgb565, wire, sizeof wire);
+    assert(length && length < 64 && feed(wire, length, &packet) == 1);
+    assert(packet.kind == TOUCHBAR_CAST_COLOR_REGION && packet.sequence == 0xffff);
+    assert(packet.row == 318 && packet.rows == 2 && packet.column == 236 && packet.columns == 4);
+    assert(touchbar_cast_unpack(packet.pixels, packet.pixel_bytes, expanded, 16));
+    assert(!memcmp(rgb565 + 2 * column, expanded, 8));
+    assert(!memcmp(rgb565 + TOUCHBAR_CAST_COLOR_STRIDE + 2 * column, expanded + 8, 8));
+    assert(!touchbar_cast_encode_region(0, 319, 2, column, columns, rgb565, wire, sizeof wire));
+    assert(!touchbar_cast_encode_region(0, 318, 2, column + 1, columns, rgb565, wire, sizeof wire));
+    assert(!touchbar_cast_encode_region(0, 318, 2, column, columns + 2, rgb565, wire, sizeof wire));
+    assert(!touchbar_cast_encode_region(0, 318, 2, column, 0, rgb565, wire, sizeof wire));
+    rgb565[0] ^= 0xf8;
+    assert(touchbar_cast_dirty_span(rgb565, previous, 2, &column, &columns));
+    assert(column == 0 && columns == TOUCHBAR_CAST_COLOR_WIDTH);
     return 0;
 }

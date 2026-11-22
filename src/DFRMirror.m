@@ -1,4 +1,5 @@
 #import "DFRMirror.h"
+#import "CompactStrip.h"
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -8,7 +9,7 @@ typedef void (*DFRStatusSetter)(int);
 typedef CGSize (*DFRScreenSizeGetter)(void);
 typedef void (*DFRMouseEventPoster)(NSEventType, CGPoint);
 
-enum { PassportRowCount = 6 };
+enum { PassportRowCount = 6, CaptureSlots = 2 };
 
 // Clear only near-black pixels connected to the outer edge. Dark detail
 // enclosed by a button remains visible, as do colored icons and labels.
@@ -56,13 +57,35 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     return result;
 }
 
+static CompactStrip measureStrip(CGImageRef image) {
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!canvas) return (CompactStrip){0};
+    CGContextDrawImage(canvas, CGRectMake(0, 0, width, height), image);
+    CompactStrip strip = compact_strip_find(CGBitmapContextGetData(canvas), width, height, width * 4);
+    CGContextRelease(canvas);
+    return strip;
+}
+
+static BOOL sameStrip(const CompactStrip *a, const CompactStrip *b) {
+    return a->count == b->count && memcmp(a->spans, b->spans, a->count * sizeof a->spans[0]) == 0;
+}
+
 @implementation DFRMirrorView {
     DFRStatusGetter _getStatus;
     DFRStatusSetter _setStatus;
     DFRScreenSizeGetter _getScreenSize;
     DFRMouseEventPoster _postMouseEvent;
-    CALayer *_imageLayer;
-    CALayer *_matteLayer;
+    id _frame;
+    CALayer *_desktopLayer;
+    NSMutableArray<CALayer *> *_desktopTiles;
+    CompactStrip _compactMap;
+    CompactStrip _candidateMap;
+    CompactStrip _visibleMap;
+    NSTimeInterval _nextCompactCheck;
     id _matteFrame;
     BOOL _removesBlackBackground;
     __weak DFRMirrorView *_dockPartner;
@@ -78,12 +101,13 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     BOOL _touchDown;
     BOOL _enabledVirtualBar;
     dispatch_source_t _timer;
-    NSTask *_capture;
+    NSTask *_captures[CaptureSlots];
+    NSTimeInterval _captureStartedAt[CaptureSlots];
     NSURL *_directory;
-    NSURL *_frameURL;
+    NSUInteger _captureSequence;
+    NSUInteger _lastPresentedSequence;
     NSUInteger _consecutiveFailures;
     NSUInteger _frameCount;
-    NSTimeInterval _captureStartedAt;
     void (^_update)(NSString *, BOOL);
 }
 
@@ -92,8 +116,9 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
         _split = 0.5;
         self.wantsLayer = YES;
         self.layer.backgroundColor = NSColor.blackColor.CGColor;
-        _imageLayer = [CALayer layer];
-        [self.layer addSublayer:_imageLayer];
+        _desktopLayer = [CALayer layer];
+        _desktopTiles = [NSMutableArray array];
+        [self.layer addSublayer:_desktopLayer];
     }
     return self;
 }
@@ -114,15 +139,16 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
         }
         _rowLayers = [layers copy];
     }
-    _imageLayer.hidden = passport || _removesBlackBackground;
-    _matteLayer.hidden = passport || !_removesBlackBackground;
+    _desktopLayer.hidden = passport;
     for (CALayer *row in _rowLayers) {
         row.hidden = !passport;
-        row.contents = passport ? _imageLayer.contents : nil;
+        row.contents = passport ? _frame : nil;
     }
     _nextRowCheck = 0;
-    if (passport && _imageLayer.contents) [self updateRowCuts:(__bridge CGImageRef)_imageLayer.contents];
+    if (passport && _frame) [self updateRowCuts:(__bridge CGImageRef)_frame];
     [self updateImageGeometry];
+    DFRMirrorView *owner = _frameSource ?: self;
+    [owner updateMatteLayers];
 }
 
 - (BOOL)removesBlackBackground { return _removesBlackBackground; }
@@ -130,17 +156,9 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 - (void)setRemovesBlackBackground:(BOOL)enabled {
     if (_removesBlackBackground == enabled) return;
     _removesBlackBackground = enabled;
-    if (enabled && !_matteLayer) {
-        _matteLayer = [CALayer layer];
-        [self.layer addSublayer:_matteLayer];
-    }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.layer.backgroundColor = enabled ? NSColor.clearColor.CGColor : NSColor.blackColor.CGColor;
-    const BOOL passport = _presentation == DFRMirrorPresentationPassport;
-    _imageLayer.hidden = passport || enabled;
-    _matteLayer.hidden = passport || !enabled;
-    [self updateImageGeometry];
     DFRMirrorView *owner = _frameSource ?: self;
     [owner updateMatteLayers];
     [CATransaction commit];
@@ -149,16 +167,20 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 - (void)updateMatteLayers {
     DFRMirrorView *partner = _dockPartner;
     const BOOL partnerNeedsMatte = partner && partner->_removesBlackBackground;
-    id frame = _imageLayer.contents;
+    id frame = _frame;
     if (frame && !_matteFrame && (_removesBlackBackground || partnerNeedsMatte)) {
         _matteFrame = (__bridge_transfer id)copyWithoutBackdrop((__bridge CGImageRef)frame);
     }
-    // Both crops reuse a single matte. USB and hit testing still read the raw frame.
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _matteLayer.contents = _removesBlackBackground ? (_matteFrame ?: frame) : nil;
-    if (partner) partner->_matteLayer.contents = partnerNeedsMatte ? (_matteFrame ?: frame) : nil;
+    [self updateDesktopContents:_removesBlackBackground ? (_matteFrame ?: frame) : frame];
+    [partner updateDesktopContents:partnerNeedsMatte ? (_matteFrame ?: frame) : frame];
     [CATransaction commit];
+}
+
+- (void)updateDesktopContents:(id)frame {
+    if (_presentation == DFRMirrorPresentationPassport) return;
+    for (NSUInteger i = 0; i < _visibleMap.count; ++i) _desktopTiles[i].contents = frame;
 }
 
 - (void)setDockPartner:(DFRMirrorView *)partner {
@@ -175,10 +197,10 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
         partner->_frameSource = self;
         partner.presentation = DFRMirrorPresentationDockRight;
         [self updateDockSplit];
-        [partner adoptDockFrame:_imageLayer.contents size:_frameSize split:_split];
-        [self updateMatteLayers];
+        [partner adoptDockFrame:_frame size:_frameSize split:_split layoutChanged:YES];
     }
     [self updateImageGeometry];
+    [self updateMatteLayers];
 }
 
 - (CGRect)sourceSegment {
@@ -187,19 +209,16 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     return CGRectMake(0, 0, 1, 1);
 }
 
-- (void)adoptDockFrame:(id)frame size:(CGSize)size split:(CGFloat)split {
-    BOOL changed = !CGSizeEqualToSize(_frameSize, size) || _split != split;
+- (void)adoptDockFrame:(id)frame size:(CGSize)size split:(CGFloat)split layoutChanged:(BOOL)changed {
+    changed |= !CGSizeEqualToSize(_frameSize, size) || _split != split;
     _frameSize = size;
     _split = split;
+    _frame = frame;
     if (changed) [self updateImageGeometry];
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _imageLayer.contents = frame;
-    [CATransaction commit];
 }
 
 - (void)updateDockSplit {
-    CGImageRef image = (__bridge CGImageRef)_imageLayer.contents;
+    CGImageRef image = (__bridge CGImageRef)_frame;
     if (!image || _frameSize.width < PassportRowCount) return;
     [self updateRowCuts:image];
     _split = _rowCuts[PassportRowCount / 2] / _frameSize.width;
@@ -207,13 +226,39 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 
 - (NSRect)fittedImageRect {
     BOOL vertical = _presentation == DFRMirrorPresentationVertical;
-    CGSize size = vertical ? CGSizeMake(_frameSize.height, _frameSize.width)
-                           : CGSizeMake(_frameSize.width * [self sourceSegment].size.width, _frameSize.height);
+    CGSize size = vertical ? CGSizeMake(_frameSize.height, _visibleMap.width)
+                           : CGSizeMake(_visibleMap.width, _frameSize.height);
     if (size.width <= 0 || size.height <= 0) return NSZeroRect;
     CGFloat scale = MIN(NSWidth(self.bounds) / size.width, NSHeight(self.bounds) / size.height);
     CGSize fitted = CGSizeMake(size.width * scale, size.height * scale);
     return NSMakeRect(NSMidX(self.bounds) - fitted.width / 2, NSMidY(self.bounds) - fitted.height / 2,
                       fitted.width, fitted.height);
+}
+
+- (CGFloat)compactLengthRatio {
+    CGFloat segment = _frameSize.width * [self sourceSegment].size.width;
+    return segment > 0 ? MIN(1, _visibleMap.width / segment) : 1;
+}
+
+- (BOOL)updateCompactMap:(CGImageRef)image resized:(BOOL)resized {
+    if (resized) {
+        _compactMap = (CompactStrip){0};
+        _candidateMap = (CompactStrip){0};
+    }
+    if (_presentation == DFRMirrorPresentationPassport) return NO;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    DFRMirrorView *partner = _dockPartner;
+    if (!resized && (_touchDown || (partner && partner->_touchDown) || now < _nextCompactCheck)) return NO;
+    _nextCompactCheck = now + 0.1;
+    CompactStrip measured = measureStrip(image);
+    // Ignore a transient blank capture. Keep the previous geometry until
+    // two samples agree on which visible regions the system is showing.
+    if (measured.count && sameStrip(&measured, &_candidateMap) && !sameStrip(&measured, &_compactMap)) {
+        _compactMap = measured;
+        return YES;
+    }
+    _candidateMap = measured;
+    return NO;
 }
 
 // Prefer dark separators near evenly spaced cuts. This keeps labels and small
@@ -279,7 +324,7 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 }
 
 - (CGImageRef)passportSourceImage {
-    CGImageRef image = (__bridge CGImageRef)_imageLayer.contents;
+    CGImageRef image = (__bridge CGImageRef)_frame;
     if (!image) return NULL;
     const size_t sourceWidth = CGImageGetWidth(image), sourceHeight = CGImageGetHeight(image);
     if (sourceWidth < PassportRowCount || sourceHeight == 0) return NULL;
@@ -390,17 +435,35 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     if (_presentation == DFRMirrorPresentationPassport) {
         [self layoutPassportRows];
     } else {
+        DFRMirrorView *owner = _frameSource ?: self;
+        CGRect segment = [self sourceSegment];
+        size_t start = (size_t)llround(segment.origin.x * _frameSize.width);
+        size_t end = (size_t)llround(CGRectGetMaxX(segment) * _frameSize.width);
+        CompactStrip full = {.spans = {{start, end}}, .count = end > start, .width = end - start};
+        _visibleMap = owner->_compactMap.count ? compact_strip_clip(&owner->_compactMap, start, end) : full;
         BOOL vertical = _presentation == DFRMirrorPresentationVertical;
         NSRect fitted = [self fittedImageRect];
         CGSize size = vertical ? CGSizeMake(fitted.size.height, fitted.size.width) : fitted.size;
-        _imageLayer.contentsRect = [self sourceSegment];
-        _imageLayer.bounds = CGRectMake(0, 0, size.width, size.height);
-        _imageLayer.position = CGPointMake(NSMidX(fitted), NSMidY(fitted));
-        _imageLayer.transform = vertical ? CATransform3DMakeRotation(-M_PI_2, 0, 0, 1) : CATransform3DIdentity;
-        _matteLayer.contentsRect = _imageLayer.contentsRect;
-        _matteLayer.bounds = _imageLayer.bounds;
-        _matteLayer.position = _imageLayer.position;
-        _matteLayer.transform = _imageLayer.transform;
+        _desktopLayer.bounds = CGRectMake(0, 0, size.width, size.height);
+        _desktopLayer.position = CGPointMake(NSMidX(fitted), NSMidY(fitted));
+        _desktopLayer.transform = vertical ? CATransform3DMakeRotation(-M_PI_2, 0, 0, 1) : CATransform3DIdentity;
+        while (_desktopTiles.count < _visibleMap.count) {
+            CALayer *tile = [CALayer layer];
+            [_desktopLayer addSublayer:tile];
+            [_desktopTiles addObject:tile];
+        }
+        CGFloat x = 0;
+        for (NSUInteger i = 0; i < _desktopTiles.count; ++i) {
+            CALayer *tile = _desktopTiles[i];
+            tile.hidden = i >= _visibleMap.count;
+            if (tile.hidden) { tile.contents = nil; continue; }
+            CompactStripSpan span = _visibleMap.spans[i];
+            CGFloat pixels = span.end - span.start;
+            CGFloat width = size.width * pixels / _visibleMap.width;
+            tile.contentsRect = CGRectMake(span.start / _frameSize.width, 0, pixels / _frameSize.width, 1);
+            tile.frame = CGRectMake(x, 0, width, size.height);
+            x += width;
+        }
     }
     [CATransaction commit];
 }
@@ -443,7 +506,6 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     }
     _directory = [NSURL fileURLWithFileSystemRepresentation:temporaryPath isDirectory:YES relativeToURL:nil];
     free(temporaryPath);
-    _frameURL = [_directory URLByAppendingPathComponent:@"frame.png"];
 
     // The main style-2 bar created by DFRSetStatus contains the frontmost app
     // and Apple's Control Strip. Allocating a separate simulator can leave it blank.
@@ -455,7 +517,7 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     _update(@"正在连接系统 Touch Bar", NO);
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4),
-                              NSEC_PER_SEC / 15, NSEC_PER_MSEC * 4);
+                              NSEC_PER_SEC / 30, NSEC_PER_MSEC * 2);
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(_timer, ^{ [weakSelf requestFrame]; });
     dispatch_resume(_timer);
@@ -464,12 +526,18 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 - (void)requestFrame {
     if (!_timer) return;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (_capture) {
-        if (_capture.isRunning && now - _captureStartedAt > 1.5) [_capture terminate];
-        return;
+    NSUInteger slot = CaptureSlots;
+    for (NSUInteger i = 0; i < CaptureSlots; ++i) {
+        if (!_captures[i]) {
+            if (slot == CaptureSlots) slot = i;
+        } else if (_captures[i].isRunning && now - _captureStartedAt[i] > 1.5) {
+            [_captures[i] terminate];
+        }
     }
+    if (slot == CaptureSlots) return;
 
-    NSURL *frameURL = _frameURL;
+    const NSUInteger sequence = ++_captureSequence;
+    NSURL *frameURL = [_directory URLByAppendingPathComponent:[NSString stringWithFormat:@"frame-%lu.png", slot]];
     NSTask *task = [NSTask new];
     // Apple's signed capture tool subscribes to the actual TouchBarServer surface.
     task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
@@ -482,7 +550,8 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
         if (finished.terminationStatus == 0) {
             CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)frameURL, NULL);
             if (source) {
-                CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+                NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES};
+                CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
                 if (image && CGImageGetHeight(image) <= 128 &&
                     CGImageGetWidth(image) > 10 * CGImageGetHeight(image)) {
                     frame = (__bridge_transfer id)image;
@@ -492,31 +561,39 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
                 CFRelease(source);
             }
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf finishedCapture:finished frame:frame]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishedCapture:finished slot:slot sequence:sequence frame:frame];
+        });
     };
-    _capture = task;
-    _captureStartedAt = now;
+    _captures[slot] = task;
+    _captureStartedAt[slot] = now;
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) {
-        _capture = nil;
+        _captures[slot] = nil;
         NSLog(@"Touch Bar Lab: could not launch system capture: %@", error.localizedDescription);
         [self fail:@"无法启动 macOS Touch Bar 截图工具"];
     }
 }
 
-- (void)finishedCapture:(NSTask *)task frame:(id)frame {
-    if (_capture != task) return;
-    _capture = nil;
+- (void)finishedCapture:(NSTask *)task slot:(NSUInteger)slot sequence:(NSUInteger)sequence frame:(id)frame {
+    if (_captures[slot] != task) return;
+    _captures[slot] = nil;
+    if (sequence <= _lastPresentedSequence) return;
     if (!frame) {
         if (++_consecutiveFailures >= 24) [self fail:@"系统未返回 Touch Bar 画面"];
         return;
     }
 
+    _lastPresentedSequence = sequence;
     _consecutiveFailures = 0;
     CGImageRef image = (__bridge CGImageRef)frame;
     CGSize size = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
     BOOL geometryChanged = !CGSizeEqualToSize(_frameSize, size);
+    DFRMirrorView *partner = _dockPartner;
+    if (geometryChanged) { [self endTouch]; [partner endTouch]; }
+    _frame = frame;
     _frameSize = size;
+    BOOL compactChanged = [self updateCompactMap:image resized:geometryChanged];
     if (_presentation == DFRMirrorPresentationPassport) {
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if (geometryChanged || (!_touchDown && now >= _nextRowCheck)) {
@@ -525,28 +602,28 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
             geometryChanged = YES;
         }
     }
-    if (geometryChanged) [self updateImageGeometry];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _imageLayer.contents = frame;
     if (_presentation == DFRMirrorPresentationPassport) {
         for (CALayer *row in _rowLayers) row.contents = frame;
     }
-    [CATransaction commit];
-    DFRMirrorView *partner = _dockPartner;
     if (partner) {
         // Keep a control together when there is a dark separator near the middle.
         // The split stays fixed during a press so pointer coordinates remain stable.
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if (geometryChanged || (!_touchDown && !partner->_touchDown && now >= _nextRowCheck)) {
+            CGFloat oldSplit = _split;
             [self updateDockSplit];
             _nextRowCheck = now + 1;
-            [self updateImageGeometry];
+            geometryChanged |= oldSplit != _split;
         }
-        [partner adoptDockFrame:frame size:size split:_split];
+        [partner adoptDockFrame:frame size:size split:_split layoutChanged:compactChanged];
     }
+    if (geometryChanged || compactChanged) [self updateImageGeometry];
     _matteFrame = nil;
     [self updateMatteLayers];
+    [CATransaction commit];
+    if ((geometryChanged || compactChanged) && self.compactLayoutChanged) self.compactLayoutChanged();
     ++_frameCount;
     if (_frameCount == 1) {
         NSLog(@"Touch Bar Lab: received first system Touch Bar frame, virtual=%d", _enabledVirtualBar);
@@ -566,7 +643,7 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 }
 
 - (void)postTouchForEvent:(NSEvent *)event {
-    if (!self.supportsVirtualTouchInput || !_imageLayer.contents) return;
+    if (!self.supportsVirtualTouchInput || !_frame) return;
 
     DFRMirrorView *owner = _frameSource ?: self;
     CGSize screenSize = owner->_getScreenSize();
@@ -598,13 +675,14 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
     if (passport) {
         CGFloat start = _rowCuts[_pressedRow];
         x = (start + x * (_rowCuts[_pressedRow + 1] - start)) / _frameSize.width;
+    } else if (_presentation == DFRMirrorPresentationVertical) {
+        CGFloat vertical = compact_strip_source_x(&_visibleMap, (1 - y) * _visibleMap.width) / _frameSize.width;
+        y = x;
+        x = vertical;
     } else {
-        CGRect segment = [self sourceSegment];
-        x = segment.origin.x + x * segment.size.width;
+        x = compact_strip_source_x(&_visibleMap, x * _visibleMap.width) / _frameSize.width;
     }
-    _pressedPoint = _presentation == DFRMirrorPresentationVertical
-        ? CGPointMake((1 - y) * screenSize.width, x * screenSize.height)
-        : CGPointMake(x * screenSize.width, y * screenSize.height);
+    _pressedPoint = CGPointMake(x * screenSize.width, y * screenSize.height);
     owner->_postMouseEvent(event.type, _pressedPoint);
     if (event.type == NSEventTypeLeftMouseUp) _touchDown = NO;
 }
@@ -641,12 +719,13 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
         dispatch_source_cancel(_timer);
         _timer = nil;
     }
-    if (_capture.isRunning) [_capture terminate];
-    _capture = nil;
+    for (NSUInteger slot = 0; slot < CaptureSlots; ++slot) {
+        if (_captures[slot].isRunning) [_captures[slot] terminate];
+        _captures[slot] = nil;
+    }
     if (_directory) {
         [[NSFileManager defaultManager] removeItemAtURL:_directory error:NULL];
         _directory = nil;
-        _frameURL = nil;
     }
     if (_enabledVirtualBar) {
         _setStatus(0);
@@ -655,9 +734,12 @@ static CGImageRef copyWithoutBackdrop(CGImageRef frame) {
 }
 
 - (void)clearFrame {
-    _imageLayer.contents = nil;
-    _matteLayer.contents = nil;
+    _frame = nil;
     _matteFrame = nil;
+    _compactMap = (CompactStrip){0};
+    _candidateMap = (CompactStrip){0};
+    _visibleMap = (CompactStrip){0};
+    for (CALayer *tile in _desktopTiles) tile.contents = nil;
     for (CALayer *row in _rowLayers) row.contents = nil;
     _frameSize = CGSizeZero;
 }

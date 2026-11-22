@@ -15,6 +15,8 @@ typedef NS_ENUM(NSInteger, DFRMirrorPresentation) {
 @property (nonatomic, readonly, getter=isTouchActive) BOOL touchActive;
 @property (nonatomic) DFRMirrorPresentation presentation;
 @property (nonatomic) BOOL removesBlackBackground;
+@property (nonatomic, readonly) CGFloat compactLengthRatio;
+@property (nonatomic, copy, nullable) void (^compactLayoutChanged)(void);
 - (void)startWithUpdate:(void (^)(NSString *message, BOOL hasFrame))update;
 - (void)stop;
 - (void)setDockPartner:(nullable DFRMirrorView *)partner;
