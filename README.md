@@ -1,8 +1,20 @@
 # Touch Bar Lab
 
-在 Mac 屏幕上显示和操作系统 Touch Bar。菜单栏可切换横向、竖向、FoloToy 屏幕和 Dock 两侧布局。Dock 两侧可选液态玻璃、纯黑或全透明背景。
+在 Mac 屏幕上显示和操作系统 Touch Bar。菜单栏可切换横向、竖向、FoloToy 屏幕和 Dock 两侧布局。横向、竖向和 Dock 布局可在「背景」菜单选择液态玻璃、纯黑或全透明（去黑框）。横向和竖向各自保存背景设置。
 
 横向、竖向及 Dock 两侧会自动收起长段空白，减少浮窗占用空间并维持按键的位置映射。正在按压或拖动时，布局暂时固定。FoloToy 屏幕布局保留原始画面的排列。
+
+竖向布局会从上到下排放原生按钮，让图标和文字保持正向。较长的连续控件沿竖栏显示，保留完整行程。
+
+Dock 两侧会按可用宽度摆放整组按键。跨越中间或放不下的内容会完整显示在 Dock 上方。Dock 占用较多空间时，整条 Touch Bar 会合并到上方的单个浮窗。
+
+「布局 → 左交互 · 右快捷」把原来的中段放到 Dock 左侧，快捷键优先放在右侧。左侧偏短时，系统按内容占宽将部分完整快捷键调到左侧。两窗同高，各自按内容收紧。内容超宽时可左右滚动，或按住 Option 拖动。打开系统表情选择器时，左侧镜像 macOS 的原生表情和分类，右侧显示原生关闭键。单窗时也按交互区、快捷区的顺序排列。
+
+可在菜单栏关闭「Dock 中段上移与合并」，切回两窗布局。Dock 太宽时，两个窗口会一起上移。这个开关默认开启，设置会自动保存。
+
+系统 Dock 放在屏幕左侧或右侧时，「Dock 两侧」模式会自动改用底部连续单窗，并避开侧边 Dock。
+
+Dock 布局的移动、缩放及窗口淡入淡出随显示刷新推进，目标为 60 fps。系统启用「减少动态效果」时直接切换布局。
 
 Touch Bar Lab 依赖 macOS 的 DFR 接口获取系统画面，接口可用性随系统版本和机型而异。系统液态玻璃需要 macOS 26 或更新版本。首次使用点击功能时，可按应用中的「启用点击」进入系统授权流程。
 
@@ -24,7 +36,7 @@ Touch Bar Lab 依赖 macOS 的 DFR 接口获取系统画面，接口可用性随
 
 `protocol/` 包含 Mac 端构建所需的完整通信协议。Passport 固件在 FoloToy 项目中构建。修改协议时，两个项目中的协议源文件需要同步。
 
-## 协议测试
+## 测试
 
 ```sh
 mkdir -p .build
@@ -34,4 +46,8 @@ cc -std=c11 -Wall -Wextra -Werror -Iprotocol \
 cc -std=c11 -Wall -Wextra -Werror -Isrc \
   tests/test_compact_strip.c src/CompactStrip.c -o .build/test_compact_strip
 .build/test_compact_strip
+xcrun swiftc src/DockLayout.swift tests/test_dock_layout.swift -o .build/test_dock_layout
+.build/test_dock_layout
+xcrun swiftc src/WindowMotion.swift tests/test_window_motion.swift -o .build/test_window_motion
+.build/test_window_motion
 ```

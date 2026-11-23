@@ -3,21 +3,50 @@ import CoreGraphics
 import SwiftUI
 
 enum StripOrientation: Int {
-    case horizontal, vertical, passport, dock
+    case horizontal, vertical, passport, dock, dockZones
 
     var hasSideControls: Bool { self == .vertical || self == .passport }
+    var usesDock: Bool { self == .dock || self == .dockZones }
+    var hasSizeSettings: Bool { self == .vertical || self == .dockZones }
+
+    var backgroundKey: String? {
+        switch self {
+        case .horizontal: "horizontalBackground"
+        case .vertical: "verticalBackground"
+        case .dock, .dockZones: "dockBackground"
+        case .passport: nil
+        }
+    }
+
+    var buttonMaterialKey: String {
+        switch self {
+        case .horizontal: "horizontalButtonMaterial"
+        case .vertical: "verticalSizePreferences"
+        case .dock: "dockButtonMaterial"
+        case .dockZones: "dockZonesButtonMaterial"
+        case .passport: "passportButtonMaterial"
+        }
+    }
+
+    var preferredBackground: StripBackground {
+        if let backgroundKey, let value = UserDefaults.standard.object(forKey: backgroundKey) as? Int,
+           let background = StripBackground(rawValue: value) {
+            return background
+        }
+        return usesDock ? .liquidGlass : .black
+    }
 
     var presentation: DFRMirrorPresentation {
         switch self {
         case .horizontal: .horizontal
         case .vertical: .vertical
         case .passport: .passport
-        case .dock: .dockLeft
+        case .dock, .dockZones: .dock
         }
     }
 }
 
-enum DockBackground: Int {
+enum StripBackground: Int {
     case liquidGlass, black, transparent
 }
 
@@ -79,13 +108,100 @@ final class LabPanel: NSPanel {
 }
 
 @available(macOS 26.0, *)
-private struct DockNotchGlass: View {
+private struct StripGlass: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         Color.clear
             .glassEffect(.clear, in: shape)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+private final class ButtonPlateState: ObservableObject {
+    struct Layout: Equatable {
+        var revision: UInt
+        var glass: Bool
+        var canvasSize = CGSize.zero
+        var canvasPlates: [CGRect] = []
+    }
+
+    let strip: DFRMirrorView
+    @Published private(set) var layout = Layout(revision: 0, glass: false)
+
+    init(strip: DFRMirrorView) { self.strip = strip }
+
+    func update(glass: Bool) {
+        let revision = strip.buttonPlateRevision
+        guard revision != layout.revision || glass != layout.glass else { return }
+        let canvas = strip.verticalButtonCanvasSize
+        layout = Layout(revision: revision, glass: glass, canvasSize: canvas,
+                        canvasPlates: canvas.isEmpty ? [] : strip.buttonPlateRects(for: canvas).map(\.rectValue))
+    }
+}
+
+private extension CGSize {
+    var isEmpty: Bool { width <= 0 || height <= 0 }
+}
+
+private struct ButtonBackplates: View {
+    @ObservedObject var state: ButtonPlateState
+
+    var body: some View {
+        GeometryReader { geometry in
+            let layout = state.layout
+            if layout.canvasSize.isEmpty {
+                ButtonPlateShapes(rects: state.strip.buttonPlateRects(for: geometry.size).map(\.rectValue),
+                                  height: geometry.size.height, glass: layout.glass)
+                    .equatable()
+            } else {
+                let target = state.strip.verticalButtonCanvasRect(for: geometry.size)
+                ButtonPlateShapes(rects: layout.canvasPlates, height: layout.canvasSize.height, glass: layout.glass)
+                    .equatable()
+                    .frame(width: layout.canvasSize.width, height: layout.canvasSize.height)
+                    .scaleEffect(target.width / layout.canvasSize.width)
+                    .position(x: target.midX, y: geometry.size.height - target.midY)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ButtonPlateShapes: View, Equatable {
+    let rects: [CGRect]
+    let height: CGFloat
+    let glass: Bool
+
+    var body: some View {
+        if #available(macOS 26.0, *), glass {
+            GlassEffectContainer(spacing: 0) { plates }
+        } else {
+            plates
+        }
+    }
+
+    private var plates: some View {
+        ZStack {
+            ForEach(rects.indices, id: \.self) { index in
+                let rect = rects[index]
+                let radius = min(8, min(rect.width, rect.height) * 0.24)
+                let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+                Group {
+                    if #available(macOS 26.0, *), glass {
+                        Color.clear
+                            .frame(width: rect.width, height: rect.height)
+                            .glassEffect(.regular.tint(.black.opacity(0.56)), in: shape)
+                            .environment(\.colorScheme, .dark)
+                    } else {
+                        shape.fill(Color(white: 0.267))
+                            .frame(width: rect.width, height: rect.height)
+                    }
+                }
+                .position(x: rect.midX, y: height - rect.midY)
+            }
+        }
     }
 }
 
@@ -135,9 +251,11 @@ final class WindowDragBar: NSView {
 
 private final class StripShell: NSView {
     private let strip: DFRMirrorView
-    private let padding: CGFloat
+    var padding: CGSize {
+        didSet { if padding != oldValue { needsLayout = true } }
+    }
 
-    init(strip: DFRMirrorView, padding: CGFloat) {
+    init(strip: DFRMirrorView, padding: CGSize) {
         self.strip = strip
         self.padding = padding
         super.init(frame: .zero)
@@ -153,19 +271,27 @@ private final class StripShell: NSView {
 
     override func layout() {
         super.layout()
-        strip.frame = bounds.insetBy(dx: min(padding, bounds.width / 2),
-                                     dy: min(padding, bounds.height / 2))
+        let frame = Self.contentRect(in: bounds, padding: padding)
+        if frame != strip.frame { strip.frame = frame }
+    }
+
+    static func contentRect(in shell: CGRect, padding: CGSize) -> CGRect {
+        shell.insetBy(dx: min(padding.width, shell.width / 2),
+                      dy: min(padding.height, shell.height / 2))
     }
 }
 
-final class HoverStripView: NSView {
+final class HoverStripView: NSView, WindowMotionViewport {
     private static let toolbarThickness: CGFloat = 28
     private static let toolbarBackground = NSColor(white: 0.14, alpha: 1).cgColor
     private static let toolbarGap: CGFloat = 4
     private static let padding: CGFloat = 8
     private static let barAspect: CGFloat = 60.0 / 2170
+    static let verticalAspect = barAspect * CGFloat(CompactStripVerticalWidthPercent) / 100
+    private static let defaultPadding = CGSize(width: padding, height: padding)
     static let controlsClearance = toolbarThickness + toolbarGap
     static let horizontalLength: CGFloat = 1085 + 2 * padding
+    static let totalPadding = 2 * padding
     static let verticalLength: CGFloat = 880
     static let passportScreen = CGSize(width: 240, height: 320)
 
@@ -173,19 +299,32 @@ final class HoverStripView: NSView {
     private let buttons: [NSButton]
     private let stripShell: StripShell
     private var nativeGlass: NSView?
+    private var buttonPlatesHost: NSHostingView<ButtonBackplates>?
+    private lazy var buttonPlateState = ButtonPlateState(strip: strip)
+    private var buttonGlassVisible = false
     private let toolbar = WindowDragBar()
-    private var hoverTimer: Timer?
     private var hovered = false
     private var controlsVisible = false
     var orientation = StripOrientation.horizontal {
         didSet {
             strip.presentation = orientation.presentation
             toolbar.orientation = orientation
-            updateBackground()
+            updatePadding()
             needsLayout = true
         }
     }
-    var dockBackground = DockBackground.liquidGlass {
+    var verticalPadding = VerticalSizePreferences().padding {
+        didSet { updatePadding() }
+    }
+    var buttonMaterial = ButtonPlateMaterial.dark {
+        didSet {
+            if buttonMaterial == oldValue { return }
+            strip.usesGlassButtonPlates = buttonMaterial == .liquidGlass
+            updateButtonPlates()
+        }
+    }
+    private var canShowButtonGlass = false
+    var background = StripBackground.black {
         didSet { updateBackground() }
     }
     var windowControls = WindowControls.hover {
@@ -195,9 +334,10 @@ final class HoverStripView: NSView {
     init(strip: DFRMirrorView, buttons: [NSButton]) {
         self.strip = strip
         self.buttons = buttons
-        self.stripShell = StripShell(strip: strip, padding: Self.padding)
+        self.stripShell = StripShell(strip: strip, padding: Self.defaultPadding)
         super.init(frame: .zero)
         addSubview(stripShell)
+        strip.buttonPlatesChanged = { [weak self] in self?.updateButtonPlates() }
         strip.layer?.cornerRadius = 6
         strip.layer?.cornerCurve = .continuous
         strip.layer?.masksToBounds = true
@@ -216,10 +356,9 @@ final class HoverStripView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     static func size(forLength length: CGFloat, orientation: StripOrientation) -> CGSize {
-        let aspect = orientation == .dock ? barAspect * 2 : barAspect
+        let aspect = orientation.usesDock ? barAspect * 2 : barAspect
         let thickness = max(0, length - 2 * padding) * aspect + 2 * padding + controlsClearance
-        return orientation == .vertical ? CGSize(width: thickness, height: length)
-                                        : CGSize(width: length, height: thickness)
+        return CGSize(width: length, height: thickness)
     }
 
     static func compactedLength(_ length: CGFloat, ratio: CGFloat) -> CGFloat {
@@ -228,18 +367,32 @@ final class HoverStripView: NSView {
         return min(length, max(76, ceil(content * ratio + 2 * padding)))
     }
 
+    static func horizontalShellHeight(_ windowHeight: CGFloat) -> CGFloat {
+        max(0, windowHeight - controlsClearance)
+    }
+
+    static func sideShellWidth(_ windowWidth: CGFloat) -> CGFloat {
+        max(0, windowWidth - controlsClearance)
+    }
+
+    private func updatePadding() {
+        stripShell.padding = orientation == .vertical ? verticalPadding : Self.defaultPadding
+    }
+
     func updateBackground() {
-        let background = orientation == .dock ? dockBackground : .black
-        let glassEnabled = background == .liquidGlass && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        canShowButtonGlass = ButtonPlateMaterial.supportsGlass &&
+            !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let glassEnabled = background == .liquidGlass && canShowButtonGlass
+        window?.appearance = !orientation.usesDock && background == .black ? NSAppearance(named: .darkAqua) : nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if #available(macOS 26.0, *), glassEnabled {
             if nativeGlass == nil {
-                let host = NSHostingView(rootView: DockNotchGlass())
+                let host = NSHostingView(rootView: StripGlass())
                 host.safeAreaRegions = []
                 host.frame = stripShell.bounds
                 host.autoresizingMask = [.width, .height]
-                stripShell.addSubview(host, positioned: .below, relativeTo: strip)
+                stripShell.addSubview(host, positioned: .below, relativeTo: buttonPlatesHost ?? strip)
                 nativeGlass = host
             }
             nativeGlass?.isHidden = false
@@ -256,9 +409,36 @@ final class HoverStripView: NSView {
         }
         toolbar.layer?.backgroundColor = background == .transparent ? NSColor.clear.cgColor : Self.toolbarBackground
         strip.removesBlackBackground = background != .black
+        updateButtonPlates()
         refreshGlassAppearance()
         CATransaction.commit()
         needsLayout = true
+    }
+
+    func updateButtonPlates() {
+        let visible = strip.hasButtonPlates
+        let glass = visible && buttonMaterial == .liquidGlass && canShowButtonGlass
+        if visible {
+            buttonPlateState.update(glass: glass)
+            let padding = orientation == .vertical ? verticalPadding : Self.defaultPadding
+            let frame = StripShell.contentRect(in: stripShell.bounds, padding: padding)
+            if let host = buttonPlatesHost {
+                if host.frame != frame { host.frame = frame }
+                if host.isHidden { host.isHidden = false }
+            } else {
+                let host = NSHostingView(rootView: ButtonBackplates(state: buttonPlateState))
+                if #available(macOS 13.3, *) { host.safeAreaRegions = [] }
+                host.frame = frame
+                stripShell.addSubview(host, positioned: .below, relativeTo: strip)
+                buttonPlatesHost = host
+            }
+        } else if let host = buttonPlatesHost, !host.isHidden {
+            host.isHidden = true
+        }
+        if glass != buttonGlassVisible {
+            buttonGlassVisible = glass
+            refreshGlassAppearance()
+        }
     }
 
     func refreshGlassAppearance() {
@@ -269,21 +449,34 @@ final class HoverStripView: NSView {
             glass.layer?.masksToBounds = false
             glass.layer?.backgroundColor = NSColor.clear.cgColor
         }
-        (window as? LabPanel)?.usesActiveGlass = showingGlass
+        (window as? LabPanel)?.usesActiveGlass = showingGlass || buttonGlassVisible
+    }
+
+    private(set) var motionContentRect: CGRect?
+
+    func presentMotionContent(in rect: CGRect?) {
+        guard rect != motionContentRect else { return }
+        motionContentRect = rect
+        layoutStrip(in: rect ?? bounds)
     }
 
     override func layout() {
         super.layout()
+        layoutStrip(in: motionContentRect ?? bounds)
+    }
+
+    private func layoutStrip(in area: CGRect) {
         let offset = Self.controlsClearance
         if orientation.hasSideControls {
-            stripShell.frame = CGRect(x: offset, y: 0, width: max(0, bounds.width - offset), height: bounds.height)
-            toolbar.frame = CGRect(x: 0, y: max(0, bounds.height - 96), width: Self.toolbarThickness, height: 96)
+            stripShell.frame = CGRect(x: area.minX + offset, y: area.minY, width: Self.sideShellWidth(area.width), height: area.height)
+            toolbar.frame = CGRect(x: area.minX, y: max(area.minY, area.maxY - 96), width: Self.toolbarThickness, height: 96)
         } else {
-            let shellHeight = max(0, bounds.height - offset)
-            stripShell.frame = CGRect(x: 0, y: 0, width: bounds.width, height: shellHeight)
-            toolbar.frame = CGRect(x: 0, y: shellHeight + Self.toolbarGap,
-                                   width: bounds.width, height: Self.toolbarThickness)
+            let shellHeight = Self.horizontalShellHeight(area.height)
+            stripShell.frame = CGRect(x: area.minX, y: area.minY, width: area.width, height: shellHeight)
+            toolbar.frame = CGRect(x: area.minX, y: area.minY + shellHeight + Self.toolbarGap,
+                                   width: area.width, height: Self.toolbarThickness)
         }
+        if buttonPlatesHost != nil { updateButtonPlates() }
         for (index, button) in buttons.enumerated() {
             let inset = 7 + CGFloat(index) * 21
             let point = orientation.hasSideControls
@@ -295,20 +488,10 @@ final class HoverStripView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        hoverTimer?.invalidate()
-        hoverTimer = nil
-        guard window != nil else { return }
-        refreshGlassAppearance()
-        // A non-key, transparent panel can miss tracking-area enter events.
-        // Sample the pointer position without installing a global event monitor.
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshHover() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        hoverTimer = timer
+        if window != nil { updateBackground() }
     }
 
-    private func refreshHover() {
+    func refreshHover() {
         guard windowControls == .hover, let window, window.isVisible else { return }
         let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         var controlsRegion = toolbar.frame
@@ -341,24 +524,52 @@ final class HoverStripView: NSView {
 }
 
 @MainActor
-final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private enum Connection {
         case idle, connecting, streaming, unavailable
     }
 
+    private struct DockLayoutInput: Equatable {
+        let screen: CGRect
+        let visibleScreen: CGRect
+        let dock: CGRect
+        let side: SideDock?
+        let contentRevision: UInt64
+        let preferences: DockZonePreferences
+        let allowsOverflow: Bool
+        let visible: Bool
+    }
+
     private let mirrorView = DFRMirrorView(frame: .zero)
     private let rightMirror = DFRMirrorView(frame: .zero)
+    private let middleMirror = DFRMirrorView(frame: .zero)
     private let dockTracker = DockTracker()
+    private let windowMotion = WindowMotion()
+    private let dockSizeSettings = DockSizeSettings()
+    private var dockSizeWindow: NSPanel?
+    private let verticalSizeSettings = VerticalSizeSettings()
+    private var verticalSizeWindow: NSPanel?
+    private var verticalSizeAnchor: CGPoint?
+    private var sizeItem: NSMenuItem?
     private var dockTimer: Timer?
+    private var hoverTimer: Timer?
+    private var lastDockLayout: DockLayoutInput?
+    private var contentRevision: UInt64 = 0
+    private var dockLifted = false
+    private var dockZoneTransfer = CompactStripSpan()
     private let statusButton = NSButton()
     private let orientationMenu = NSMenu()
     private let controlsMenu = NSMenu()
     private let backgroundMenu = NSMenu()
+    private let buttonMaterialMenu = NSMenu()
     private var backgroundItem: NSMenuItem?
+    private var dockOverflowItem: NSMenuItem?
     private let castMenu = NSMenu()
     private let usbCast = PassportUSBCast()
     private var panel: LabPanel?
     private var rightPanel: LabPanel?
+    private var middlePanel: LabPanel?
+    private var stripPanels: [LabPanel] { [panel, rightPanel, middlePanel].compactMap { $0 } }
     private var statusItem: NSStatusItem?
     private var visibilityItem: NSMenuItem?
     private var moveItem: NSMenuItem?
@@ -370,7 +581,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var retriesRemaining = 1
     private var expanded = false
     private var orientation = StripOrientation(rawValue: UserDefaults.standard.integer(forKey: "stripOrientation")) ?? .horizontal
-    private var dockBackground = DockBackground(rawValue: UserDefaults.standard.integer(forKey: "dockBackground")) ?? .liquidGlass
+    private var dockOverflowLayout = UserDefaults.standard.object(forKey: "dockOverflowLayout") as? Bool ?? true
     private var windowControls = WindowControls(rawValue: UserDefaults.standard.integer(forKey: "windowControls")) ?? .hover
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -378,7 +589,12 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = makePanel(for: mirrorView, title: "Touch Bar Lab", frame: fittedWindow(on: screen))
 
         mirrorView.setAccessibilityLabel("系统 Touch Bar")
-        mirrorView.compactLayoutChanged = { [weak self] in self?.resizeForTouchBarContent() }
+        mirrorView.compactLayoutChanged = { [weak self] in
+            guard let self else { return }
+            self.contentRevision &+= 1
+            self.resizeForTouchBarContent()
+        }
+        windowMotion.shouldPause = { [weak self] in self?.mirrorView.isTouchActive == true }
 
         statusButton.target = self
         statusButton.action = #selector(handleStatusButton)
@@ -392,10 +608,12 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ])
 
         panel = window
+        window.delegate = self
         installStatusMenu()
         applyLayout()
         window.orderFrontRegardless()
         syncDockWindows()
+        syncHoverTimer()
         observeDisplayPower()
         connect()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -418,18 +636,18 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
-        window.isMovable = orientation != .dock
+        window.isMovable = !orientation.usesDock
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.appearance = orientation == .dock ? nil : NSAppearance(named: .darkAqua)
         let buttons = [
             windowButton(title: "关闭窗口", tint: .systemRed, action: #selector(closePanel)),
             windowButton(title: "隐藏窗口", tint: .systemYellow, action: #selector(hidePanel)),
-            windowButton(title: orientation == .dock ? "切换为浮动窗口" : "切换窗口大小",
+            windowButton(title: orientation.usesDock ? "切换为浮动窗口" : "切换窗口大小",
                          tint: .systemGreen, action: #selector(toggleSize)),
         ]
         let content = HoverStripView(strip: strip, buttons: buttons)
-        content.dockBackground = dockBackground
         content.orientation = orientation
+        content.buttonMaterial = currentButtonMaterial
+        content.background = orientation.preferredBackground
         content.windowControls = windowControls
         window.contentView = content
         return window
@@ -437,106 +655,476 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applyLayout() {
         guard let panel else { return }
-        let docking = orientation == .dock
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        windowMotion.cancel()
+        lastDockLayout = nil
+        setDockRowAlignment(false)
+        dockZoneTransfer = CompactStripSpan()
+        let spacing = orientation == .dockZones ? dockSizeSettings.preferences.buttonSpacing : 0
+        mirrorView.dockButtonSpacing = spacing
+        rightMirror.dockButtonSpacing = spacing
+        mirrorView.scrollsWideDockContent = orientation == .dockZones
+        rightMirror.scrollsWideDockContent = orientation == .dockZones
+        let docking = orientation.usesDock
         panel.isMovable = !docking
-        panel.appearance = docking ? nil : NSAppearance(named: .darkAqua)
         (panel.contentView as? HoverStripView)?.orientation = orientation
         panel.title = docking ? "Touch Bar Lab · 左侧" : "Touch Bar Lab"
         mirrorView.setAccessibilityLabel(docking ? "系统 Touch Bar 左半" : "系统 Touch Bar")
         if docking {
             if rightPanel == nil {
                 rightPanel = makePanel(for: rightMirror, title: "Touch Bar Lab · 右侧", frame: panel.frame)
-                rightMirror.setAccessibilityLabel("系统 Touch Bar 右半")
+                rightMirror.setAccessibilityLabel("系统 Touch Bar 右侧")
                 rightMirror.menu = statusItem?.menu
             }
-            mirrorView.setDockPartner(rightMirror)
+            if middlePanel == nil {
+                middlePanel = makePanel(for: middleMirror, title: "Touch Bar Lab · Dock 上方", frame: panel.frame)
+                middleMirror.setAccessibilityLabel("系统 Touch Bar 中段")
+                middleMirror.menu = statusItem?.menu
+            }
+            rightPanel?.title = orientation == .dockZones ? "Touch Bar Lab · 快捷区" : "Touch Bar Lab · 右侧"
+            rightMirror.setAccessibilityLabel(orientation == .dockZones ? "系统 Touch Bar 快捷区" : "系统 Touch Bar 右侧")
+            mirrorView.setDockOverlays([rightMirror, middleMirror])
             positionDockWindows()
         } else {
             dockTimer?.invalidate()
             dockTimer = nil
-            mirrorView.setDockPartner(nil)
+            dockLifted = false
+            mirrorView.setDockOverlays([])
             rightPanel?.orderOut(nil)
+            middlePanel?.orderOut(nil)
             panel.alphaValue = 1
             panel.ignoresMouseEvents = false
             if let screen = panel.screen ?? NSScreen.main {
-                panel.setFrame(fittedWindow(on: screen.visibleFrame), display: true)
+                windowMotion.snap(panel, to: fittedWindow(on: screen.visibleFrame))
             }
+        }
+        applyButtonMaterial()
+        applyBackground(orientation.preferredBackground)
+    }
+
+    private var currentButtonMaterial: ButtonPlateMaterial {
+        if orientation == .vertical { return verticalSizeSettings.preferences.buttonMaterial }
+        let rawValue = UserDefaults.standard.string(forKey: orientation.buttonMaterialKey)
+        return rawValue.flatMap(ButtonPlateMaterial.init(rawValue:)) ?? .dark
+    }
+
+    private func applyButtonMaterial() {
+        let material = currentButtonMaterial
+        let windows = orientation.usesDock ? stripPanels : [panel].compactMap { $0 }
+        for window in windows { (window.contentView as? HoverStripView)?.buttonMaterial = material }
+    }
+
+    private func applyBackground(_ background: StripBackground) {
+        let windows = orientation.usesDock ? stripPanels : [panel].compactMap { $0 }
+        for window in windows {
+            (window.contentView as? HoverStripView)?.background = background
         }
     }
 
     private func refreshVisibleGlass() {
-        guard !screenIsAsleep, orientation == .dock else { return }
-        for window in [panel, rightPanel].compactMap({ $0 }) where window.isVisible {
+        guard !screenIsAsleep else { return }
+        for window in stripPanels where window.isVisible {
             (window.contentView as? HoverStripView)?.refreshGlassAppearance()
         }
     }
 
-    private func positionDockWindows() {
-        guard !mirrorView.isTouchActive, !rightMirror.isTouchActive,
-              let panel, let rightPanel, let dock = dockTracker.footprint() else { return }
-        let frames = DockPlacement.fit(screen: dock.screen.frame, dock: dock.bounds,
-                                       limit: HoverStripView.horizontalLength / 2) { width in
-            HoverStripView.size(forLength: width, orientation: .dock).height
+    private func setDockRowAlignment(_ paired: Bool) {
+        if paired, let panel, let rightPanel {
+            windowMotion.alignRow(leader: panel, follower: rightPanel)
+        } else {
+            windowMotion.clearRowAlignment()
         }
-        func apply(_ original: CGRect, to window: LabPanel, ratio: CGFloat, left: Bool) {
-            let width = HoverStripView.compactedLength(original.width, ratio: ratio)
-            let frame = CGRect(x: left ? original.maxX - width : original.minX, y: original.minY,
-                               width: width, height: original.height)
-            if window.frame != frame { window.setFrame(frame, display: true) }
-            let empty = ratio == 0
-            window.alphaValue = empty ? 0 : 1
-            window.ignoresMouseEvents = empty
-        }
-        apply(frames.left, to: panel, ratio: mirrorView.compactLengthRatio, left: true)
-        apply(frames.right, to: rightPanel, ratio: rightMirror.compactLengthRatio, left: false)
+        mirrorView.dockHeightPeer = paired ? rightMirror : nil
+        rightMirror.dockHeightPeer = paired ? mirrorView : nil
     }
 
-    private func resizeForTouchBarContent() {
+    private func positionDockWindows() {
+        guard !mirrorView.isTouchActive, let panel, let rightPanel, let middlePanel,
+              let dock = dockTracker.footprint() else { return }
+        let zone = orientation == .dockZones ? dockSizeSettings.preferences : DockZonePreferences()
+        let input = DockLayoutInput(screen: dock.screen.frame, visibleScreen: dock.screen.visibleFrame,
+                                    dock: dock.bounds, side: dock.side, contentRevision: contentRevision,
+                                    preferences: zone, allowsOverflow: dockOverflowLayout, visible: panel.isVisible)
+        guard lastDockLayout != input else { return }
+        lastDockLayout = input
+        let placement = DockPlacement(screen: dock.screen.frame, dock: dock.bounds,
+                                      wasLifted: dockLifted, options: zone.placement)
+        dockLifted = dock.side == nil && placement.lifted
+        let sourceWidth = Int(mirrorView.framePixelWidth)
+        let room = dock.side.map { placement.widthBesideSideDock($0) } ?? placement.width
+        let scale = zone.percent / 100
+        let length = min(HoverStripView.horizontalLength * scale, room)
+        let height = HoverStripView.size(forLength: length, orientation: .horizontal).height
+        let visibleHeight = HoverStripView.horizontalShellHeight(height)
+        let pxScale = max(1, length - HoverStripView.totalPadding) / CGFloat(max(1, sourceWidth))
+
+        func setFrame(_ frame: CGRect, on window: LabPanel) {
+            windowMotion.move(window, to: frame)
+        }
+        func showAuxiliary(_ frame: CGRect?, on window: LabPanel) {
+            guard panel.isVisible, let frame else {
+                windowMotion.hide(window)
+                return
+            }
+            windowMotion.show(window, at: frame)
+        }
+        func reserve(_ range: NSRange, for view: DFRMirrorView, in window: LabPanel) {
+            // Keep the outgoing texture until its window finishes fading.
+            if range.length > 0 || !window.isVisible { view.dockSourceRange = range }
+        }
+        func width(_ view: DFRMirrorView) -> CGFloat {
+            let ratio = CGFloat(view.compactPixelWidth) / CGFloat(max(1, sourceWidth))
+            let base = HoverStripView.compactedLength(length, ratio: ratio)
+            return min(length, base + CGFloat(view.dockButtonGapCount) * view.dockButtonSpacing)
+        }
+        func capacity(_ sideWidth: CGFloat) -> UInt {
+            UInt(max(0, sideWidth - HoverStripView.totalPadding) / pxScale)
+        }
+        func sourceRanges(_ split: DockStripSplit) -> (left: NSRange, middle: NSRange, right: NSRange) {
+            (NSRange(location: 0, length: split.leftEnd),
+             NSRange(location: split.leftEnd, length: split.rightStart - split.leftEnd),
+             NSRange(location: split.rightStart, length: sourceWidth - split.rightStart))
+        }
+
+        let empty = NSRange(location: 0, length: 0)
+        if orientation == .dockZones, sourceWidth > 0 {
+            let single = dock.side != nil || placement.lifted
+            let closeEnd = Int(mirrorView.dockPickerCloseEnd)
+            let split = closeEnd > 0 ? DockStripSplit(leftEnd: closeEnd, rightStart: sourceWidth)
+                : mirrorView.dockSplit(forLeftCapacity: single ? .max : capacity(placement.leftWidth),
+                                       rightCapacity: single ? .max : capacity(placement.rightWidth))
+            let ranges = sourceRanges(split)
+            reserve(empty, for: middleMirror, in: middlePanel)
+            showAuxiliary(nil, on: middlePanel)
+
+            if single {
+                dockZoneTransfer = CompactStripSpan()
+                setDockRowAlignment(false)
+                mirrorView.setDockRanges(ranges.middle, second: ranges.left, third: ranges.right)
+                reserve(empty, for: rightMirror, in: rightPanel)
+                showAuxiliary(nil, on: rightPanel)
+                panel.title = "Touch Bar Lab · 交互与快捷"
+                let barWidth = width(mirrorView)
+                let frame = dock.side.map { placement.bottomBesideSideDock($0, width: barWidth, height: height) }
+                    ?? placement.above(width: barWidth, height: height)
+                setFrame(frame, on: panel)
+                updateDockSizePreview(dock, windows: [.init(role: .combined, frame: frame)])
+                return
+            }
+
+            func sourceSpan(_ range: NSRange) -> CompactStripSpan {
+                CompactStripSpan(start: range.location, end: NSMaxRange(range))
+            }
+            func contentRoom(_ available: CGFloat) -> CGFloat {
+                max(0, min(length, available) - HoverStripView.totalPadding)
+            }
+            dockZoneTransfer = closeEnd > 0 ? CompactStripSpan() : mirrorView.balancedDockTransfer(
+                DockStripBalance(interaction: sourceSpan(ranges.middle), leading: sourceSpan(ranges.left),
+                                 trailing: sourceSpan(ranges.right), previous: dockZoneTransfer,
+                                 scale: pxScale, spacing: zone.buttonSpacing,
+                                 left_capacity: contentRoom(placement.leftWidth),
+                                 right_capacity: contentRoom(placement.rightWidth), source_height: 0))
+            let moved = dockZoneTransfer
+            let transfer = NSRange(location: moved.start, length: moved.end - moved.start)
+            if mirrorView.compactWidth(inDockRange: ranges.middle) == 0 && transfer.length == 0 {
+                setDockRowAlignment(false)
+                mirrorView.setDockRanges(ranges.left, second: ranges.right, third: empty)
+                reserve(empty, for: rightMirror, in: rightPanel)
+                showAuxiliary(nil, on: rightPanel)
+                panel.title = "Touch Bar Lab · 快捷区"
+                let frame = placement.side(width: width(mirrorView), height: height, left: false, visibleHeight: visibleHeight)
+                setFrame(frame, on: panel)
+                updateDockSizePreview(dock, windows: [.init(role: .shortcuts, frame: frame)])
+            } else {
+                mirrorView.setDockRanges(ranges.middle, second: transfer, third: empty)
+                if transfer.length == 0 {
+                    rightMirror.setDockRanges(ranges.left, second: ranges.right, third: empty)
+                } else if moved.start >= ranges.right.location {
+                    rightMirror.setDockRanges(ranges.left,
+                        second: NSRange(location: ranges.right.location, length: moved.start - ranges.right.location),
+                        third: NSRange(location: moved.end, length: NSMaxRange(ranges.right) - moved.end))
+                } else {
+                    rightMirror.setDockRanges(NSRange(location: ranges.left.location, length: moved.start - ranges.left.location),
+                        second: NSRange(location: moved.end, length: NSMaxRange(ranges.left) - moved.end),
+                        third: ranges.right)
+                }
+                let hasShortcuts = rightMirror.compactPixelWidth > 0
+                setDockRowAlignment(hasShortcuts)
+                panel.title = "Touch Bar Lab · 交互区"
+                let interaction = placement.side(width: width(mirrorView), height: height, left: true, visibleHeight: visibleHeight)
+                let shortcuts = hasShortcuts ? placement.side(width: width(rightMirror), height: height, left: false,
+                                                               visibleHeight: visibleHeight) : nil
+                setFrame(interaction, on: panel)
+                showAuxiliary(shortcuts, on: rightPanel)
+                var windows: [DockSizePreview.Window] = [.init(role: .interaction, frame: interaction)]
+                if let shortcuts { windows.append(.init(role: .shortcuts, frame: shortcuts)) }
+                updateDockSizePreview(dock, windows: windows)
+            }
+            return
+        }
+
+        if dock.side != nil || sourceWidth == 0 || (dockOverflowLayout && placement.lifted) {
+            setDockRowAlignment(false)
+            mirrorView.dockSourceRange = NSRange(location: 0, length: sourceWidth)
+            reserve(empty, for: rightMirror, in: rightPanel)
+            reserve(empty, for: middleMirror, in: middlePanel)
+            panel.title = dock.side != nil ? "Touch Bar Lab · 底部" : "Touch Bar Lab · Dock 上方"
+            let barWidth = sourceWidth == 0 ? min(245, length) : width(mirrorView)
+            let frame = dock.side.map { placement.bottomBesideSideDock($0, width: barWidth, height: height) }
+                ?? placement.above(width: barWidth, height: height)
+            setFrame(frame, on: panel)
+            showAuxiliary(nil, on: rightPanel)
+            showAuxiliary(nil, on: middlePanel)
+            if orientation == .dockZones {
+                updateDockSizePreview(dock, windows: [.init(role: .combined, frame: frame)])
+            }
+            return
+        }
+
+        if !dockOverflowLayout {
+            let groups = mirrorView.dockSplit(forLeftCapacity: .max, rightCapacity: .max)
+            let separator = groups.leftEnd
+            let cut = separator == groups.rightStart && separator > 0 && separator < sourceWidth
+                ? separator : sourceWidth / 2
+            mirrorView.dockSourceRange = NSRange(location: 0, length: cut)
+            rightMirror.dockSourceRange = NSRange(location: cut, length: sourceWidth - cut)
+            reserve(empty, for: middleMirror, in: middlePanel)
+            setDockRowAlignment(mirrorView.compactPixelWidth > 0 && rightMirror.compactPixelWidth > 0)
+            panel.title = "Touch Bar Lab · 左侧"
+            if placement.lifted {
+                let frames = placement.splitAbove(leftWidth: width(mirrorView), rightWidth: width(rightMirror), height: height)
+                setFrame(frames.left, on: panel)
+                showAuxiliary(rightMirror.compactPixelWidth > 0 ? frames.right : nil, on: rightPanel)
+            } else {
+                setFrame(placement.side(width: width(mirrorView), height: height, left: true), on: panel)
+                let rightFrame = placement.side(width: width(rightMirror), height: height, left: false)
+                showAuxiliary(rightMirror.compactPixelWidth > 0 ? rightFrame : nil, on: rightPanel)
+            }
+            showAuxiliary(nil, on: middlePanel)
+            return
+        }
+
+        let split = mirrorView.dockSplit(forLeftCapacity: capacity(placement.leftWidth),
+                                         rightCapacity: capacity(placement.rightWidth))
+        let (left, middle, right) = sourceRanges(split)
+        // Keep the capture owner's status controls in a visible pane even
+        // when there is no source content on the left of the Dock.
+        let primaryIsLeft = left.length > 0
+        let primaryIsMiddle = !primaryIsLeft && middle.length > 0
+        mirrorView.dockSourceRange = primaryIsLeft ? left : primaryIsMiddle ? middle : right
+        let middleRange = primaryIsLeft ? middle : empty
+        let rightRange = primaryIsLeft || primaryIsMiddle ? right : empty
+        reserve(middleRange, for: middleMirror, in: middlePanel)
+        reserve(rightRange, for: rightMirror, in: rightPanel)
+        setDockRowAlignment(primaryIsLeft && rightRange.length > 0 && rightMirror.compactPixelWidth > 0)
+
+        let middleClearance = height - HoverStripView.controlsClearance + 4
+        if primaryIsLeft {
+            panel.title = "Touch Bar Lab · 左侧"
+            setFrame(placement.side(width: width(mirrorView), height: height, left: true), on: panel)
+        } else if primaryIsMiddle {
+            panel.title = "Touch Bar Lab · Dock 上方"
+            setFrame(placement.above(width: width(mirrorView), height: height,
+                                     clearance: right.length > 0 ? middleClearance : 0), on: panel)
+        } else {
+            panel.title = "Touch Bar Lab · 右侧"
+            setFrame(placement.side(width: width(mirrorView), height: height, left: false), on: panel)
+        }
+
+        showAuxiliary(rightRange.length > 0 && rightMirror.compactPixelWidth > 0
+            ? placement.side(width: width(rightMirror), height: height, left: false) : nil, on: rightPanel)
+        showAuxiliary(middleRange.length > 0 && middleMirror.compactPixelWidth > 0
+            ? placement.above(width: width(middleMirror), height: height, clearance: middleClearance) : nil, on: middlePanel)
+    }
+
+    private func resizeForTouchBarContent(animated: Bool = true) {
         guard let panel, panel.isVisible, !screenIsAsleep else { return }
-        if orientation == .dock {
+        if orientation.usesDock {
             positionDockWindows()
         } else if orientation != .passport, let screen = panel.screen ?? NSScreen.main {
-            let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+            let destination = windowMotion.destinationFrame(of: panel)
+            let center = verticalSizeAnchor ?? CGPoint(x: destination.midX, y: destination.midY)
             let frame = fittedWindow(on: screen.visibleFrame, centeredAt: center)
-            if panel.frame != frame { panel.setFrame(frame, display: true) }
+            if animated { windowMotion.move(panel, to: frame, vertical: orientation == .vertical) }
+            else { windowMotion.snap(panel, to: frame) }
+            if orientation == .vertical { (panel.contentView as? HoverStripView)?.updateButtonPlates() }
+            updateVerticalSizePreview()
         }
+    }
+
+    func windowDidMove(_ notification: Notification) { updateVerticalSizePreview() }
+    func windowDidResize(_ notification: Notification) { updateVerticalSizePreview() }
+    func windowDidChangeScreen(_ notification: Notification) { updateVerticalSizePreview() }
+
+    private func updateVerticalSizePreview() {
+        guard orientation == .vertical, verticalSizeWindow?.isVisible == true,
+              let panel, let screen = panel.screen ?? NSScreen.main else { return }
+        let backing = panel.frame
+        let frame = (panel.contentView as? HoverStripView)?.motionContentRect?.offsetBy(dx: backing.minX, dy: backing.minY)
+            ?? backing
+        let shell = CGRect(x: frame.minX + HoverStripView.controlsClearance, y: frame.minY,
+                           width: HoverStripView.sideShellWidth(frame.width), height: frame.height)
+        let content = StripShell.contentRect(in: shell, padding: verticalSizeSettings.preferences.padding)
+        let buttons = content.isEmpty ? [] : mirrorView.verticalButtonRects(for: content.size).map {
+            $0.rectValue.offsetBy(dx: content.minX, dy: content.minY)
+        }
+        verticalSizeSettings.updatePreview(VerticalSizePreview(screen: screen.frame, strip: shell,
+                                                               buttons: buttons, expanded: expanded))
+    }
+
+    private func updateDockSizePreview(_ dock: DockTracker.Footprint, windows: [DockSizePreview.Window]) {
+        guard dockSizeWindow?.isVisible == true else { return }
+        let backingScale = max(1, dock.screen.backingScaleFactor)
+        func align(_ value: CGFloat) -> CGFloat { (value * backingScale).rounded() / backingScale }
+        let aligned = windows.map { window in
+            let frame = window.frame
+            let shell = CGRect(x: align(frame.minX), y: align(frame.minY), width: align(frame.width),
+                               height: HoverStripView.horizontalShellHeight(align(frame.height)))
+            let mirror = windows.count > 1 && window.role == .shortcuts ? rightMirror : mirrorView
+            let content = shell.insetBy(dx: HoverStripView.totalPadding / 2, dy: HoverStripView.totalPadding / 2)
+            let keys = content.width > 0 && content.height > 0
+                ? mirror.dockButtonRects(for: content.size).map { $0.rectValue.offsetBy(dx: content.minX, dy: content.minY) }
+                : []
+            return DockSizePreview.Window(role: window.role, frame: shell, keys: keys)
+        }
+        dockSizeSettings.updatePreview(DockSizePreview(screen: dock.screen.frame, dock: dock.bounds,
+                                                       windows: aligned))
+    }
+
+    @objc private func showSizePanel() {
+        switch orientation {
+        case .vertical: showVerticalSizePanel()
+        case .dockZones: showDockSizePanel()
+        default: break
+        }
+    }
+
+    private func makeSizeWindow(title: String) -> NSPanel {
+        let window = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        window.title = title
+        window.isFloatingPanel = true
+        window.becomesKeyOnlyIfNeeded = true
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        return window
+    }
+
+    private func showVerticalSizePanel() {
+        showPanel()
+        if verticalSizeWindow == nil {
+            let window = makeSizeWindow(title: "竖向 Touch Bar 大小调节")
+            let view = NSHostingView(rootView: VerticalSizePanel(
+                settings: verticalSizeSettings,
+                apply: { [weak self] value in
+                    guard let self else { return }
+                    self.verticalSizeSettings.setPreferences(value)
+                    self.applyButtonMaterial()
+                    self.expanded = false
+                    self.resizeForTouchBarContent(animated: false)
+                },
+                editingChanged: { [weak self] editing in
+                    guard let self else { return }
+                    self.verticalSizeAnchor = editing ? self.panel.map {
+                        CGPoint(x: $0.frame.midX, y: $0.frame.midY)
+                    } : nil
+                },
+                close: { [weak window] in window?.close() }))
+            window.contentView = view
+            window.setContentSize(view.fittingSize)
+            window.center()
+            verticalSizeWindow = window
+        }
+        if verticalSizeWindow?.isVisible == false { verticalSizeAnchor = nil }
+        verticalSizeWindow?.makeKeyAndOrderFront(nil)
+        updateVerticalSizePreview()
+    }
+
+    private func showDockSizePanel() {
+        showPanel()
+        if dockSizeWindow == nil {
+            let window = makeSizeWindow(title: "Touch Bar 布局调节")
+            let view = NSHostingView(rootView: DockSizePanel(
+                settings: dockSizeSettings,
+                apply: { [weak self] value in
+                    guard let self else { return }
+                    self.dockSizeSettings.setPreferences(value)
+                    let spacing = self.dockSizeSettings.preferences.buttonSpacing
+                    self.mirrorView.dockButtonSpacing = spacing
+                    self.rightMirror.dockButtonSpacing = spacing
+                    self.positionDockWindows()
+                },
+                close: { [weak window] in window?.close() }))
+            window.contentView = view
+            window.setContentSize(view.fittingSize)
+            window.center()
+            dockSizeWindow = window
+        }
+        dockSizeWindow?.orderFrontRegardless()
+        lastDockLayout = nil
+        positionDockWindows()
     }
 
     private func syncDockWindows() {
-        let visible = orientation == .dock && panel?.isVisible == true && !screenIsAsleep
+        let visible = orientation.usesDock && panel?.isVisible == true && !screenIsAsleep
         guard visible else {
             dockTimer?.invalidate()
             dockTimer = nil
+            lastDockLayout = nil
+            windowMotion.cancel()
+            setDockRowAlignment(false)
             rightPanel?.orderOut(nil)
+            middlePanel?.orderOut(nil)
             return
         }
         positionDockWindows()
-        if rightPanel?.isVisible == false { rightPanel?.orderFrontRegardless() }
         guard dockTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.positionDockWindows() }
         }
         RunLoop.main.add(timer, forMode: .common)
         dockTimer = timer
     }
 
+    private func syncHoverTimer() {
+        guard windowControls == .hover, panel?.isVisible == true, !screenIsAsleep else {
+            hoverTimer?.invalidate()
+            hoverTimer = nil
+            return
+        }
+        guard hoverTimer == nil else { return }
+        // One pointer sample loop also covers non-key panels that miss tracking-area events.
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for window in self.stripPanels where window.isVisible {
+                    (window.contentView as? HoverStripView)?.refreshHover()
+                }
+            }
+        }
+        timer.tolerance = 0.005
+        RunLoop.main.add(timer, forMode: .common)
+        hoverTimer = timer
+    }
+
     private func fittedWindow(on screen: CGRect, centeredAt center: CGPoint? = nil) -> CGRect {
         let available = screen.insetBy(dx: 18, dy: 16)
-        let vertical = orientation == .vertical
-        let availableLength = vertical ? available.height : available.width
-        let compactLength = vertical ? HoverStripView.verticalLength : HoverStripView.horizontalLength
-        let length = max(1, expanded ? availableLength : min(compactLength, availableLength))
         let size: CGSize
-        if orientation == .passport {
+        if orientation == .vertical {
+            size = verticalWindowSize(fitting: available.size)
+        } else if orientation == .passport {
             let screen = HoverStripView.passportScreen
             let clearance = HoverStripView.controlsClearance
             let fit = min((available.width - clearance) / screen.width, available.height / screen.height)
             let scale = max(0.1, min(expanded ? 1.5 : 1, fit))
             size = CGSize(width: screen.width * scale + clearance, height: screen.height * scale)
         } else {
+            let length = max(1, expanded ? available.width : min(HoverStripView.horizontalLength, available.width))
             let full = HoverStripView.size(forLength: length, orientation: orientation)
             let compact = HoverStripView.compactedLength(length, ratio: mirrorView.compactLengthRatio)
-            size = vertical ? CGSize(width: full.width, height: compact) : CGSize(width: compact, height: full.height)
+            size = CGSize(width: compact, height: full.height)
         }
         let origin: CGPoint
         if let center {
@@ -549,6 +1137,31 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let x = max(available.minX, min(origin.x, available.maxX - size.width))
         let y = max(available.minY, min(origin.y, available.maxY - size.height))
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
+    }
+
+    private func verticalWindowSize(fitting room: CGSize) -> CGSize {
+        let preferences = verticalSizeSettings.preferences
+        let nominal = expanded ? room.height : min(HoverStripView.verticalLength, room.height) * preferences.percent / 100
+        let referenceWidth = max(1, nominal - HoverStripView.totalPadding) * HoverStripView.verticalAspect
+        let sideInsets = preferences.horizontalPadding * 2 + HoverStripView.controlsClearance
+        let plateScale = preferences.buttonWidthPercent / 100
+        let iconScale = preferences.iconPercent / 100
+        let widthMultiplier = mirrorView.verticalWidthMultiplier
+        let availableWidth = max(1, room.width - sideInsets)
+        let barWidth = min(availableWidth, referenceWidth * preferences.widthPercent / 100 * widthMultiplier)
+        let basePlateWidth = min(barWidth, referenceWidth * iconScale * widthMultiplier)
+        let contentWidth = min(availableWidth, max(barWidth, basePlateWidth * plateScale))
+        if let content = panel?.contentView as? HoverStripView {
+            content.verticalPadding = preferences.padding
+        }
+        mirrorView.verticalStyle = DFRVerticalStyle(referenceWidth: referenceWidth, contentWidth: barWidth,
+                                                    buttonScale: iconScale, buttonSpacing: preferences.buttonSpacing,
+                                                    buttonPlateScale: plateScale, buttonPlateWidthLimit: contentWidth,
+                                                    stylesButtonPlates: plateScale != 1 || preferences.buttonMaterial == .liquidGlass)
+        let contentHeight = mirrorView.preferredVerticalHeight
+        let height = contentHeight > 0 ? ceil(contentHeight + preferences.verticalPadding * 2) : nominal
+        return CGSize(width: min(room.width, contentWidth + sideInsets),
+                      height: min(room.height, max(76, height)))
     }
 
     private func installStatusMenu() {
@@ -565,15 +1178,21 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         orientationMenu.addItem(makeMenuItem("横向", action: #selector(changeOrientation(_:)),
                                              tag: StripOrientation.horizontal.rawValue))
-        orientationMenu.addItem(makeMenuItem("竖向（旋转 90°）", action: #selector(changeOrientation(_:)),
+        orientationMenu.addItem(makeMenuItem("竖向", action: #selector(changeOrientation(_:)),
                                              tag: StripOrientation.vertical.rawValue))
         orientationMenu.addItem(makeMenuItem("FoloToy 屏幕（240 × 320）", action: #selector(changeOrientation(_:)),
                                              tag: StripOrientation.passport.rawValue))
         orientationMenu.addItem(makeMenuItem("Dock 两侧", action: #selector(changeOrientation(_:)),
                                              tag: StripOrientation.dock.rawValue))
+        orientationMenu.addItem(makeMenuItem("左交互 · 右快捷", action: #selector(changeOrientation(_:)),
+                                             tag: StripOrientation.dockZones.rawValue))
         let layoutItem = NSMenuItem(title: "布局", action: nil, keyEquivalent: "")
         layoutItem.submenu = orientationMenu
         menu.addItem(layoutItem)
+        let size = makeMenuItem("大小调节…", action: #selector(showSizePanel))
+        size.isHidden = !orientation.hasSizeSettings
+        sizeItem = size
+        menu.addItem(size)
 
         controlsMenu.addItem(makeMenuItem("悬停时显示", action: #selector(changeControls(_:)),
                                           tag: WindowControls.hover.rawValue))
@@ -587,16 +1206,30 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let glassTitle: String
         if #available(macOS 26.0, *) { glassTitle = "液态玻璃（跟随系统）" } else { glassTitle = "石墨色" }
-        backgroundMenu.addItem(makeMenuItem(glassTitle, action: #selector(changeDockBackground(_:)),
-                                            tag: DockBackground.liquidGlass.rawValue))
-        backgroundMenu.addItem(makeMenuItem("纯黑", action: #selector(changeDockBackground(_:)),
-                                            tag: DockBackground.black.rawValue))
-        backgroundMenu.addItem(makeMenuItem("全透明", action: #selector(changeDockBackground(_:)),
-                                            tag: DockBackground.transparent.rawValue))
-        let background = NSMenuItem(title: "Dock 背景", action: nil, keyEquivalent: "")
+        backgroundMenu.addItem(makeMenuItem(glassTitle, action: #selector(changeBackground(_:)),
+                                            tag: StripBackground.liquidGlass.rawValue))
+        backgroundMenu.addItem(makeMenuItem("纯黑", action: #selector(changeBackground(_:)),
+                                            tag: StripBackground.black.rawValue))
+        backgroundMenu.addItem(makeMenuItem("全透明（去黑框）", action: #selector(changeBackground(_:)),
+                                            tag: StripBackground.transparent.rawValue))
+        let background = NSMenuItem(title: "背景", action: nil, keyEquivalent: "")
         background.submenu = backgroundMenu
         backgroundItem = background
         menu.addItem(background)
+
+        buttonMaterialMenu.addItem(makeMenuItem(ButtonPlateMaterial.dark.title,
+                                               action: #selector(changeButtonMaterial(_:))))
+        if ButtonPlateMaterial.supportsGlass {
+            buttonMaterialMenu.addItem(makeMenuItem(ButtonPlateMaterial.liquidGlass.title,
+                                                   action: #selector(changeButtonMaterial(_:)), tag: 1))
+        }
+        let buttonMaterial = NSMenuItem(title: "按钮底板", action: nil, keyEquivalent: "")
+        buttonMaterial.submenu = buttonMaterialMenu
+        menu.addItem(buttonMaterial)
+
+        let dockOverflow = makeMenuItem("Dock 中段上移与合并", action: #selector(toggleDockOverflowLayout))
+        dockOverflowItem = dockOverflow
+        menu.addItem(dockOverflow)
 
         let castItem = NSMenuItem(title: "投送到 FoloToy", action: nil, keyEquivalent: "")
         castItem.submenu = castMenu
@@ -619,7 +1252,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .horizontal: rect = CGRect(x: 1.5, y: 5.5, width: 15, height: 7)
             case .vertical: rect = CGRect(x: 5.5, y: 1.5, width: 7, height: 15)
             case .passport: rect = CGRect(x: 3.5, y: 1.5, width: 11, height: 15)
-            case .dock:
+            case .dock, .dockZones:
                 NSColor.black.setStroke()
                 for (x, width) in [(1.0, 4.0), (6.5, 5.0), (13.0, 4.0)] {
                     let frame = CGRect(x: x, y: 5.5, width: width, height: 7)
@@ -666,22 +1299,46 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         visibilityItem?.title = panel?.isVisible == true ? "隐藏 Touch Bar" : "显示 Touch Bar"
-        moveItem?.title = orientation == .dock ? "切换为浮动窗口" : "移动窗口"
-        moveItem?.toolTip = orientation == .dock ? "解除 Dock 跟随"
+        moveItem?.title = orientation.usesDock ? "切换为浮动窗口" : "移动窗口"
+        moveItem?.toolTip = orientation.usesDock ? "解除 Dock 跟随"
             : "显示控制栏后拖动把手，也可按住 Option 拖动 Touch Bar"
-        moveItem?.state = orientation != .dock && windowControls == .always ? .on : .off
+        moveItem?.state = !orientation.usesDock && windowControls == .always ? .on : .off
         for item in orientationMenu.items { item.state = item.tag == orientation.rawValue ? .on : .off }
         for item in controlsMenu.items { item.state = item.tag == windowControls.rawValue ? .on : .off }
-        backgroundItem?.isHidden = orientation != .dock
-        for item in backgroundMenu.items { item.state = item.tag == dockBackground.rawValue ? .on : .off }
+        backgroundItem?.isHidden = orientation.backgroundKey == nil
+        sizeItem?.isHidden = !orientation.hasSizeSettings
+        dockOverflowItem?.isHidden = orientation != .dock
+        dockOverflowItem?.state = dockOverflowLayout ? .on : .off
+        let background = orientation.preferredBackground
+        for item in backgroundMenu.items { item.state = item.tag == background.rawValue ? .on : .off }
+        let usesGlass = currentButtonMaterial == .liquidGlass
+        for item in buttonMaterialMenu.items { item.state = (item.tag == 1) == usesGlass ? .on : .off }
     }
 
-    @objc private func changeDockBackground(_ item: NSMenuItem) {
-        guard let choice = DockBackground(rawValue: item.tag) else { return }
-        dockBackground = choice
-        UserDefaults.standard.set(choice.rawValue, forKey: "dockBackground")
-        (panel?.contentView as? HoverStripView)?.dockBackground = choice
-        (rightPanel?.contentView as? HoverStripView)?.dockBackground = choice
+    @objc private func changeButtonMaterial(_ item: NSMenuItem) {
+        let material: ButtonPlateMaterial = item.tag == 1 ? .liquidGlass : .dark
+        if orientation == .vertical {
+            var preferences = verticalSizeSettings.preferences
+            preferences.buttonMaterial = material
+            verticalSizeSettings.setPreferences(preferences)
+        } else {
+            UserDefaults.standard.set(material.rawValue, forKey: orientation.buttonMaterialKey)
+        }
+        applyButtonMaterial()
+        if orientation == .vertical { resizeForTouchBarContent(animated: false) }
+    }
+
+    @objc private func changeBackground(_ item: NSMenuItem) {
+        guard let key = orientation.backgroundKey, let choice = StripBackground(rawValue: item.tag) else { return }
+        UserDefaults.standard.set(choice.rawValue, forKey: key)
+        applyBackground(choice)
+    }
+
+    @objc private func toggleDockOverflowLayout(_ item: NSMenuItem) {
+        dockOverflowLayout.toggle()
+        UserDefaults.standard.set(dockOverflowLayout, forKey: "dockOverflowLayout")
+        item.state = dockOverflowLayout ? .on : .off
+        resizeForTouchBarContent()
     }
 
     private func updateCastMenu() {
@@ -721,7 +1378,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleMoveMode() {
-        if orientation == .dock {
+        if orientation.usesDock {
             selectLayout(.horizontal)
             setControls(.always)
             return
@@ -741,8 +1398,8 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setControls(_ mode: WindowControls) {
         windowControls = mode
-        (panel?.contentView as? HoverStripView)?.windowControls = mode
-        (rightPanel?.contentView as? HoverStripView)?.windowControls = mode
+        for window in stripPanels { (window.contentView as? HoverStripView)?.windowControls = mode }
+        syncHoverTimer()
         UserDefaults.standard.set(mode.rawValue, forKey: "windowControls")
     }
 
@@ -752,6 +1409,11 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func selectLayout(_ next: StripOrientation) {
         guard next != orientation else { return }
+        if next != .dockZones { dockSizeWindow?.orderOut(nil) }
+        if next != .vertical {
+            verticalSizeAnchor = nil
+            verticalSizeWindow?.orderOut(nil)
+        }
         orientation = next
         expanded = false
         UserDefaults.standard.set(next.rawValue, forKey: "stripOrientation")
@@ -780,23 +1442,28 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func hidePanel() {
         guard let panel else { return }
+        dockSizeWindow?.orderOut(nil)
+        verticalSizeAnchor = nil
+        verticalSizeWindow?.orderOut(nil)
         usbCast.stop()
         panel.orderOut(nil)
         syncDockWindows()
-        (rightPanel?.contentView as? HoverStripView)?.setHovered(false)
-        (panel.contentView as? HoverStripView)?.setHovered(false)
+        syncHoverTimer()
+        for window in stripPanels { (window.contentView as? HoverStripView)?.setHovered(false) }
         stopMirror()
     }
 
     @objc private func toggleSize() {
-        if orientation == .dock {
+        if orientation.usesDock {
             selectLayout(.horizontal)
             return
         }
         guard let panel, let screen = panel.screen ?? NSScreen.main else { return }
         expanded.toggle()
-        let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
-        panel.setFrame(fittedWindow(on: screen.visibleFrame, centeredAt: center), display: true, animate: true)
+        let destination = windowMotion.destinationFrame(of: panel)
+        let center = CGPoint(x: destination.midX, y: destination.midY)
+        windowMotion.move(panel, to: fittedWindow(on: screen.visibleFrame, centeredAt: center),
+                          vertical: orientation == .vertical)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -808,6 +1475,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let panel, !panel.isVisible {
             panel.orderFrontRegardless()
             syncDockWindows()
+            syncHoverTimer()
             retriesRemaining = 1
             connect()
         }
@@ -852,6 +1520,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingConnection = nil
         connection = .idle
         mirrorView.stop()
+        (panel?.contentView as? HoverStripView)?.updateButtonPlates()
     }
 
     private func observeDisplayPower() {
@@ -861,8 +1530,9 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             center.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil,
                                queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    (self?.panel?.contentView as? HoverStripView)?.updateBackground()
-                    (self?.rightPanel?.contentView as? HoverStripView)?.updateBackground()
+                    for window in self?.stripPanels ?? [] {
+                        (window.contentView as? HoverStripView)?.updateBackground()
+                    }
                 }
             },
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: workspace,
@@ -873,12 +1543,17 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.displayPowerChanged(asleep: false) }
             },
+            center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
+                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.mirrorView.requestInteractiveRefresh() }
+            },
         ]
     }
 
     private func displayPowerChanged(asleep: Bool) {
         screenIsAsleep = asleep
         syncDockWindows()
+        syncHoverTimer()
         if asleep {
             panel?.releaseGlassAppearance()
             usbCast.stop()
@@ -938,12 +1613,14 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         permissionTimer?.invalidate()
         dockTimer?.invalidate()
-        panel?.releaseGlassAppearance()
-        rightPanel?.releaseGlassAppearance()
+        hoverTimer?.invalidate()
+        windowMotion.cancel()
+        for window in stripPanels { window.releaseGlassAppearance() }
         usbCast.stop()
         let center = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { center.removeObserver($0) }
-        stopMirror()
+        pendingConnection?.cancel()
+        mirrorView.shutdown()
     }
 }
 
