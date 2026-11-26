@@ -11,7 +11,48 @@ static unsigned feed(const uint8_t *wire, size_t length, touchbar_cast_packet_t 
     return matches;
 }
 
+static void test_widescreen(void) {
+    uint8_t wire[TOUCHBAR_CAST_WIRE_MAX];
+    uint8_t current[2 * TOUCHBAR_CAST_WIDE_STRIDE] = {0};
+    uint8_t previous[sizeof current] = {0}, output[sizeof current];
+    touchbar_cast_packet_t packet = {0};
+    size_t length = touchbar_cast_encode(TOUCHBAR_CAST_HELLO_WIDE, NULL, wire, sizeof wire);
+    assert(feed(wire, length, &packet) == 1 && packet.kind == TOUCHBAR_CAST_HELLO_WIDE);
+    uint16_t x = 0, columns = 0;
+    assert(!touchbar_cast_wide_dirty_span(current, previous, 2, &x, &columns));
+    current[2 * 511] = 0xf8;
+    current[TOUCHBAR_CAST_WIDE_STRIDE + 2 * 639 + 1] = 0x1f;
+    assert(touchbar_cast_wide_dirty_span(current, previous, 2, &x, &columns));
+    assert(x == 510 && columns == 130);
+    length = touchbar_cast_encode_wide_region(0xfffe, 170, 2, x, columns, current, wire, sizeof wire);
+    assert(length && feed(wire, length, &packet) == 1);
+    assert(packet.kind == TOUCHBAR_CAST_WIDE_REGION && packet.sequence == 0xfffe);
+    assert(packet.row == 170 && packet.rows == 2 && packet.column == 510 && packet.columns == 130);
+    assert(touchbar_cast_unpack(packet.pixels, packet.pixel_bytes, output, 2 * columns * 2));
+    assert(!memcmp(output, current + x * 2, columns * 2));
+    assert(!memcmp(output + columns * 2, current + TOUCHBAR_CAST_WIDE_STRIDE + x * 2, columns * 2));
+    assert(!touchbar_cast_encode_wide_region(0, 171, 2, x, columns, current, wire, sizeof wire));
+    assert(!touchbar_cast_encode_wide_region(0, 170, 2, x, columns + 2, current, wire, sizeof wire));
+    assert(!touchbar_cast_encode_wide_region(0, 170, 2, x + 1, columns - 2, current, wire, sizeof wire));
+
+    // Even a completely different 640-pixel scanline fits the old byte-credit window.
+    for (unsigned i = 0; i < TOUCHBAR_CAST_WIDE_WIDTH; ++i) {
+        current[2 * i] = (uint8_t)(i >> 8);
+        current[2 * i + 1] = (uint8_t)i;
+    }
+    length = touchbar_cast_encode_wide_region(1, 0, 1, 0, TOUCHBAR_CAST_WIDE_WIDTH, current, wire, sizeof wire);
+    assert(length && length < TOUCHBAR_CAST_PIPE_WINDOW_BYTES && feed(wire, length, &packet) == 1);
+    assert(touchbar_cast_unpack(packet.pixels, packet.pixel_bytes, output, TOUCHBAR_CAST_WIDE_STRIDE));
+    assert(!memcmp(output, current, TOUCHBAR_CAST_WIDE_STRIDE));
+
+    const uint8_t sequence[] = {0xff, 0xff};
+    length = touchbar_cast_encode(TOUCHBAR_CAST_WIDE_PRESENT, sequence, wire, sizeof wire);
+    assert(feed(wire, length, &packet) == 1);
+    assert(packet.kind == TOUCHBAR_CAST_WIDE_PRESENT && packet.sequence == 0xffff && !packet.pixel_bytes);
+}
+
 int main(void) {
+    test_widescreen();
     uint8_t wire[TOUCHBAR_CAST_WIRE_MAX], pixels[TOUCHBAR_CAST_FRAME_BYTES];
     touchbar_cast_packet_t packet = {0};
     size_t length = touchbar_cast_encode(TOUCHBAR_CAST_HELLO, NULL, wire, sizeof wire);

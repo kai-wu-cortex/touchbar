@@ -2,46 +2,100 @@ import AppKit
 import QuartzCore
 
 struct WindowSpring {
-    private var position: SIMD4<Double>
-    private var velocity = SIMD4<Double>.zero
+    struct Timing {
+        static let regular = Self(rate: 32)
+        static let vertical = Self(rate: 44)
+        static let notch = Self(rate: 22, damping: 0.65)
+
+        let decayRate: Double
+        let frequency: Double
+
+        private init(rate: Double, damping: Double = 1) {
+            decayRate = rate * damping
+            frequency = rate * sqrt(1 - damping * damping)
+        }
+    }
+
+    private var position: SIMD8<Double>
+    private var velocity = SIMD8<Double>.zero
     private(set) var opacity: Double
 
-    init(frame: CGRect, opacity: Double) {
-        position = Self.vector(frame)
+    init(frame: CGRect, opacity: Double, radius: Double = 0) {
+        position = Self.vector(frame, radius: radius)
         self.opacity = opacity
     }
 
     var frame: CGRect {
-        CGRect(x: position.x, y: position.y, width: max(1, position.z), height: max(1, position.w))
+        CGRect(x: position[0], y: position[1], width: max(1, position[2]), height: max(1, position[3]))
     }
 
-    // Critical damping in closed form. Retargeting keeps both the current
-    // position and velocity, even if the next Dock sample arrives mid-flight.
-    mutating func step(toward frame: CGRect, opacity targetOpacity: Double, elapsed: TimeInterval, rate: Double = 32) -> Bool {
-        let target = Self.vector(frame)
+    var radius: Double { max(0, position[4]) }
+
+    // Closed-form damping keeps position and velocity continuous on retarget.
+    mutating func step(toward frame: CGRect, opacity targetOpacity: Double, elapsed: TimeInterval,
+                       timing: Timing = .regular, radius targetRadius: Double = 0) -> Bool {
+        let target = Self.vector(frame, radius: targetRadius)
         let offset = position - target
-        let slope = velocity + rate * offset
+        let rate = timing.decayRate
+        let frequency = timing.frequency
         let decay = exp(-rate * elapsed)
-        position = target + (offset + slope * elapsed) * decay
-        velocity = (velocity - rate * slope * elapsed) * decay
+        let slope = velocity + rate * offset
+        if frequency > 0 {
+            let angle = frequency * elapsed
+            let sine = sin(angle)
+            let cosine = cos(angle)
+            let decayingOffset = offset * cosine + (slope / frequency) * sine
+            position = target + decayingOffset * decay
+            velocity = (slope * cosine - offset * (frequency * sine) - decayingOffset * rate) * decay
+        } else {
+            position = target + (offset + slope * elapsed) * decay
+            velocity = (velocity - rate * slope * elapsed) * decay
+        }
         opacity += (targetOpacity - opacity) * (1 - exp(-26 * elapsed))
 
         let remaining = position - target
-        let finished = (0..<4).allSatisfy { abs(remaining[$0]) < 0.3 && abs(velocity[$0]) < 6 }
+        let finished = (0..<5).allSatisfy { abs(remaining[$0]) < 0.3 && abs(velocity[$0]) < 6 }
             && abs(opacity - targetOpacity) < 0.012
-        if finished { self = WindowSpring(frame: frame, opacity: targetOpacity) }
+        if finished { self = WindowSpring(frame: frame, opacity: targetOpacity, radius: targetRadius) }
         return finished
     }
 
-    private static func vector(_ frame: CGRect) -> SIMD4<Double> {
-        SIMD4(Double(frame.minX), Double(frame.minY), Double(frame.width), Double(frame.height))
+    func reboundBounds(toward target: CGRect, timing: Timing) -> CGRect {
+        guard timing.frequency > 0 else { return frame.union(target) }
+        // The first two turning points bound the remaining, decaying trajectory.
+        // Plan the backing area once so the overshoot never gets clipped.
+        func limits(_ position: Double, _ speed: Double, _ destination: CGFloat) -> ClosedRange<CGFloat> {
+            let offset = position - destination
+            let rate = timing.decayRate
+            let frequency = timing.frequency
+            let sineTerm = (speed + rate * offset) / frequency
+            let velocitySineTerm = -frequency * offset - rate * sineTerm
+            let root = atan2(-speed, velocitySineTerm).truncatingRemainder(dividingBy: .pi)
+            let first = root < 0 ? root + .pi : root
+            func projected(at phase: Double) -> CGFloat {
+                destination + exp(-rate * phase / frequency) * (offset * cos(phase) + sineTerm * sin(phase))
+            }
+            let a = projected(at: first)
+            let b = projected(at: first + .pi)
+            return min(position, destination, a, b)...max(position, destination, a, b)
+        }
+        let left = limits(position[0], velocity[0], target.minX).lowerBound
+        let bottom = limits(position[1], velocity[1], target.minY).lowerBound
+        let right = limits(position[0] + position[2], velocity[0] + velocity[2], target.maxX).upperBound
+        let top = limits(position[1] + position[3], velocity[1] + velocity[3], target.maxY).upperBound
+        return CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
+    }
+
+    private static func vector(_ frame: CGRect, radius: Double) -> SIMD8<Double> {
+        SIMD8(Double(frame.minX), Double(frame.minY), Double(frame.width), Double(frame.height), radius, 0, 0, 0)
     }
 }
 
 @MainActor
 protocol WindowMotionViewport: AnyObject {
     var motionContentRect: CGRect? { get }
-    func presentMotionContent(in rect: CGRect?)
+    var motionNotchRadius: Double? { get }
+    func presentMotionContent(in rect: CGRect?, notchRadius: Double?)
 }
 
 @MainActor
@@ -73,8 +127,9 @@ final class WindowMotion: NSObject {
         let window: NSWindow
         var spring: WindowSpring
         var target: CGRect
+        var notchRadius: Double?
         var hiding: Bool
-        var rate: Double
+        var timing: WindowSpring.Timing
         var measurement: ResizeMeasurement?
         var viewport: CGRect?
     }
@@ -100,24 +155,28 @@ final class WindowMotion: NSObject {
         transitions[ObjectIdentifier(window)]?.target ?? window.frame
     }
 
-    func snap(_ window: NSWindow, to frame: CGRect) {
+    func snap(_ window: NSWindow, to frame: CGRect, notchRadius: Double? = nil) {
         let transition = transitions.removeValue(forKey: ObjectIdentifier(window))
         apply(frame, opacity: 1, to: window)
-        if transition?.viewport != nil { (window.contentView as? WindowMotionViewport)?.presentMotionContent(in: nil) }
+        if transition?.viewport != nil || notchRadius != nil {
+            (window.contentView as? WindowMotionViewport)?.presentMotionContent(in: nil, notchRadius: notchRadius)
+        }
         if alignedRow?.leader === window { alignVisibleFollower() }
         if transitions.isEmpty { stop() }
     }
 
-    func move(_ window: NSWindow, to requestedFrame: CGRect, vertical: Bool = false) {
+    func move(_ window: NSWindow, to requestedFrame: CGRect, vertical: Bool = false, notchRadius: Double? = nil) {
         let key = ObjectIdentifier(window)
         let frame = pixelAligned(requestedFrame, for: window)
         if window.ignoresMouseEvents { window.ignoresMouseEvents = false }
         guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            snap(window, to: frame)
+            snap(window, to: frame, notchRadius: notchRadius)
             return
         }
-        if transitions[key] == nil, frame == window.frame, window.alphaValue == 1 { return }
-        retarget(window, to: frame, hiding: false, vertical: vertical)
+        let shownRadius = (window.contentView as? WindowMotionViewport)?.motionNotchRadius
+        if transitions[key] == nil, frame == window.frame, window.alphaValue == 1,
+           notchRadius == nil || shownRadius == notchRadius { return }
+        retarget(window, to: frame, hiding: false, vertical: vertical, notchRadius: notchRadius)
     }
 
     func show(_ window: NSWindow, at frame: CGRect) {
@@ -152,8 +211,10 @@ final class WindowMotion: NSObject {
             if transition.hiding { finishHiding(transition.window) }
             else {
                 if transition.viewport != nil {
-                    apply(transition.spring.frame, opacity: 1, to: transition.window)
-                    (transition.window.contentView as? WindowMotionViewport)?.presentMotionContent(in: nil)
+                    let frame = transition.notchRadius != nil ? transition.target : transition.spring.frame
+                    apply(frame, opacity: 1, to: transition.window)
+                    (transition.window.contentView as? WindowMotionViewport)?
+                        .presentMotionContent(in: nil, notchRadius: transition.notchRadius)
                 }
                 transition.window.alphaValue = 1
             }
@@ -161,29 +222,34 @@ final class WindowMotion: NSObject {
         transitions.removeAll()
     }
 
-    private func retarget(_ window: NSWindow, to frame: CGRect, hiding: Bool, vertical: Bool = false) {
+    private func retarget(_ window: NSWindow, to frame: CGRect, hiding: Bool, vertical: Bool = false,
+                          notchRadius: Double? = nil) {
         let key = ObjectIdentifier(window)
         let prior = transitions[key]
-        if prior?.target == frame && prior?.hiding == hiding { return }
+        if prior?.target == frame && prior?.hiding == hiding && prior?.notchRadius == notchRadius { return }
         let shown = prior?.spring.frame ?? window.frame
-        let spring = prior?.spring ?? WindowSpring(frame: shown, opacity: Double(window.alphaValue))
+        let surface = window.contentView as? WindowMotionViewport
+        let spring = prior?.spring ?? WindowSpring(frame: shown, opacity: Double(window.alphaValue),
+                                                   radius: surface?.motionNotchRadius ?? 0)
+        let timing: WindowSpring.Timing = notchRadius != nil ? .notch : vertical ? .vertical : .regular
         var measurement = prior?.measurement
         if logPerformance, vertical, abs(frame.height - shown.height) > 1 {
             let direction = frame.height > shown.height ? "grow" : "shrink"
             if measurement?.direction != direction { measurement = ResizeMeasurement(direction: direction) }
         }
         var viewport: CGRect?
-        if vertical, let surface = window.contentView as? WindowMotionViewport,
-           prior?.viewport != nil || shown.size != frame.size {
+        if vertical, let surface, prior?.viewport != nil || shown.size != frame.size || notchRadius != nil {
             // Keep the WindowServer backing store at one size during the spring.
             // Only the strip inside it moves until the destination is reached.
-            let canvas = pixelAligned(window.frame.union(shown).union(frame), for: window)
+            let envelope = spring.reboundBounds(toward: frame, timing: timing)
+            let canvas = pixelAligned(window.frame.union(envelope), for: window)
             viewport = canvas
-            surface.presentMotionContent(in: shown.offsetBy(dx: -canvas.minX, dy: -canvas.minY))
             apply(canvas, opacity: spring.opacity, to: window)
+            surface.presentMotionContent(in: shown.offsetBy(dx: -canvas.minX, dy: -canvas.minY), notchRadius: nil)
         }
-        transitions[key] = Transition(window: window, spring: spring, target: frame, hiding: hiding,
-                                      rate: vertical ? 44 : 32, measurement: measurement, viewport: viewport)
+        transitions[key] = Transition(window: window, spring: spring, target: frame, notchRadius: notchRadius,
+                                      hiding: hiding, timing: timing,
+                                      measurement: measurement, viewport: viewport)
         if stopClock == nil { start(on: window.screen ?? NSScreen.main) }
     }
 
@@ -230,7 +296,8 @@ final class WindowMotion: NSObject {
         guard var transition = transitions[key] else { return }
         let opacity: Double = transition.hiding ? 0 : 1
         let finished = reduceMotion || transition.spring.step(toward: transition.target, opacity: opacity,
-                                                              elapsed: elapsed, rate: transition.rate)
+                                                              elapsed: elapsed, timing: transition.timing,
+                                                              radius: transition.notchRadius ?? 0)
         let frame = finished ? transition.target : transition.spring.frame
         if finished && transition.hiding {
             finishHiding(transition.window)
@@ -239,11 +306,13 @@ final class WindowMotion: NSObject {
             let changed: Bool
             if let viewport = transition.viewport, let surface = window.contentView as? WindowMotionViewport {
                 let local = pixelAligned(frame.offsetBy(dx: -viewport.minX, dy: -viewport.minY), for: window)
-                changed = surface.motionContentRect != local
-                if changed { surface.presentMotionContent(in: local) }
+                let radius = transition.notchRadius.map { finished ? $0 : transition.spring.radius }
+                changed = surface.motionContentRect != local || (radius != nil && surface.motionNotchRadius != radius)
                 if finished {
                     apply(transition.target, opacity: opacity, to: window)
-                    surface.presentMotionContent(in: nil)
+                    surface.presentMotionContent(in: nil, notchRadius: radius)
+                } else if changed {
+                    surface.presentMotionContent(in: local, notchRadius: radius)
                 }
             } else {
                 changed = apply(frame, opacity: finished ? opacity : transition.spring.opacity, to: window)
@@ -281,8 +350,9 @@ final class WindowMotion: NSObject {
     private func pixelAligned(_ frame: CGRect, for window: NSWindow) -> CGRect {
         let scale = max(1, window.backingScaleFactor)
         func align(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
-        return CGRect(x: align(frame.minX), y: align(frame.minY),
-                      width: align(frame.width), height: align(frame.height))
+        let x = align(frame.minX)
+        let y = align(frame.minY)
+        return CGRect(x: x, y: y, width: align(frame.maxX) - x, height: align(frame.maxY) - y)
     }
 
     private func finishHiding(_ window: NSWindow) {

@@ -20,6 +20,19 @@ typedef struct {
     bool stylesButtonPlates;
 } DFRVerticalStyle;
 
+typedef NS_ENUM(NSInteger, DFRWideTouchPhase) {
+    DFRWideTouchPhaseBegan,
+    DFRWideTouchPhaseMoved,
+    DFRWideTouchPhaseEnded,
+    DFRWideTouchPhaseCancelled,
+};
+
+@interface DFRWideCastFrame : NSObject
+@property (nonatomic, readonly) NSData *pixels;
+- (BOOL)hasSameLayoutAsFrame:(DFRWideCastFrame *)frame NS_SWIFT_NAME(hasSameLayout(as:));
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
 @interface DFRMirrorView : NSView
 @property (nonatomic, readonly) BOOL supportsVirtualTouchInput;
 @property (nonatomic, readonly, getter=isTouchActive) BOOL touchActive;
@@ -58,5 +71,8 @@ typedef struct {
 - (NSArray<NSValue *> *)buttonPlateRectsForSize:(NSSize)size NS_SWIFT_NAME(buttonPlateRects(for:));
 - (nullable NSData *)passportCastFrame;
 - (nullable NSData *)passportColorCastFrame;
+- (nullable NSData *)passportWideCastFrame;
+- (nullable DFRWideCastFrame *)passportWideCastSnapshot;
+- (void)postWideTouch:(DFRWideTouchPhase)phase at:(CGPoint)point frame:(nullable DFRWideCastFrame *)frame;
 @end
 NS_ASSUME_NONNULL_END

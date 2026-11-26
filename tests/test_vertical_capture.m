@@ -13,6 +13,10 @@
 - (void)presentCapture:(DFRCaptureFrame *)frame;
 @end
 
+@interface DFRWideCastFrame (TouchTesting)
+- (BOOL)sourceRowAtPanelPoint:(CGPoint)point rect:(CGRect *)rect span:(CompactStripSpan *)span;
+@end
+
 static NSURL *makeFixture(NSURL *directory, NSUInteger keys, NSUInteger gap) {
     const size_t width = 1080, height = 60;
     CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -153,6 +157,45 @@ int main(void) {
             ++visibleRows;
         }
         assert(visibleRows > 1 && visibleRows < PassportRowCount);
+
+        NSData *wide = nil;
+        deadline = [NSDate dateWithTimeIntervalSinceNow:1];
+        while (!(wide = [view passportWideCastFrame]) && deadline.timeIntervalSinceNow > 0)
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+        assert(wide.length == TOUCHBAR_CAST_WIDE_FRAME_BYTES);
+        const uint8_t *widePixels = wide.bytes;
+        NSUInteger lit = 0;
+        for (int y = 0; y < TOUCHBAR_CAST_WIDE_HEIGHT; ++y) {
+            NSUInteger offset = y * TOUCHBAR_CAST_WIDE_STRIDE;
+            for (int x = 0; x < TOUCHBAR_CAST_WIDE_WIDTH; ++x) {
+                const BOOL litPixel = widePixels[offset + x*2] || widePixels[offset + x*2 + 1];
+                if (x < 4 || x >= TOUCHBAR_CAST_WIDE_WIDTH - 4 || y < 4 || y >= TOUCHBAR_CAST_WIDE_HEIGHT - 4)
+                    assert(!litPixel);
+                if (litPixel) ++lit;
+            }
+        }
+        assert(lit > 1000);
+
+        DFRWideCastFrame *snapshot = [view passportWideCastSnapshot];
+        assert([snapshot.pixels isEqualToData:wide]);
+        CGRect rect;
+        CompactStripSpan span;
+        assert(![snapshot sourceRowAtPanelPoint:CGPointMake(2, 86) rect:&rect span:&span]);
+        assert(![snapshot sourceRowAtPanelPoint:CGPointMake(40, 170) rect:&rect span:&span]);
+        BOOL mapped = NO;
+        for (int y = 5; y < TOUCHBAR_CAST_WIDE_HEIGHT - 5 && !mapped; ++y) {
+            for (int x = 5; x < TOUCHBAR_CAST_WIDE_WIDTH - 5; ++x) {
+                const size_t i = 2 * (y * TOUCHBAR_CAST_WIDE_WIDTH + x);
+                if (!widePixels[i] && !widePixels[i + 1]) continue;
+                const CGPoint point = CGPointMake(x + 0.5, TOUCHBAR_CAST_WIDE_HEIGHT - y - 0.5);
+                assert([snapshot sourceRowAtPanelPoint:point rect:&rect span:&span]);
+                assert(CGRectContainsPoint(rect, point) && span.end > span.start && span.end <= 1080);
+                mapped = YES;
+                break;
+            }
+        }
+        assert(mapped);
+
         const NSSize horizontalSize = {400, 60};
         DFRMirrorView *joined = [[DFRMirrorView alloc] initWithFrame:(NSRect){NSZeroPoint, horizontalSize}];
         joined.usesGlassButtonPlates = YES;

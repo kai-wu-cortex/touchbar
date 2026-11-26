@@ -24,7 +24,9 @@ static size_t payload_size(touchbar_cast_kind_t kind) {
         case TOUCHBAR_CAST_HELLO:
         case TOUCHBAR_CAST_HELLO_COLOR:
         case TOUCHBAR_CAST_HELLO_FAST:
-        case TOUCHBAR_CAST_HELLO_PIPE: return 0;
+        case TOUCHBAR_CAST_HELLO_PIPE:
+        case TOUCHBAR_CAST_HELLO_WIDE: return 0;
+        case TOUCHBAR_CAST_WIDE_PRESENT: return 2;
         case TOUCHBAR_CAST_FRAME: return TOUCHBAR_CAST_FRAME_BYTES;
         case TOUCHBAR_CAST_COLOR_BAND: return TOUCHBAR_CAST_COLOR_PAYLOAD_BYTES;
         default: return SIZE_MAX;
@@ -119,50 +121,90 @@ size_t touchbar_cast_encode_packed(uint16_t sequence, uint16_t row, uint8_t rows
     return size ? encode(TOUCHBAR_CAST_COLOR_PACKED, data, meta + size, wire, capacity) : 0;
 }
 
-size_t touchbar_cast_encode_region(uint16_t sequence, uint16_t row, uint8_t rows,
-                                  uint8_t column, uint8_t columns, const uint8_t *rgb565,
-                                  uint8_t *wire, size_t capacity) {
-    if (!rgb565 || !valid_rows(row, rows) || !valid_columns(column, columns)) return 0;
+static bool valid_wide_region(uint16_t row, uint8_t rows, uint16_t column, uint16_t columns) {
+    return rows && rows <= TOUCHBAR_CAST_PACKED_ROWS && row + rows <= TOUCHBAR_CAST_WIDE_HEIGHT &&
+           columns && ((column | columns) & 1) == 0 && column + columns <= TOUCHBAR_CAST_WIDE_WIDTH;
+}
+
+static size_t encode_region(touchbar_cast_kind_t kind, uint16_t sequence, uint16_t row, uint8_t rows,
+                            uint16_t column, uint16_t columns, const uint8_t *rgb565,
+                            uint8_t *wire, size_t capacity) {
+    const bool wide = kind == TOUCHBAR_CAST_WIDE_REGION;
+    const size_t width = wide ? TOUCHBAR_CAST_WIDE_WIDTH : TOUCHBAR_CAST_COLOR_WIDTH;
     uint8_t data[TOUCHBAR_CAST_FRAME_BYTES] = {
-        (uint8_t)sequence, (uint8_t)(sequence >> 8), (uint8_t)row, (uint8_t)(row >> 8), rows, column, columns,
+        (uint8_t)sequence, (uint8_t)(sequence >> 8), (uint8_t)row, (uint8_t)(row >> 8), rows,
     };
-    size_t out = TOUCHBAR_CAST_REGION_META;
-    if (columns == TOUCHBAR_CAST_COLOR_WIDTH) {
+    data[5] = (uint8_t)column;
+    data[6] = wide ? (uint8_t)(column >> 8) : (uint8_t)columns;
+    data[7] = (uint8_t)columns;
+    data[8] = (uint8_t)(columns >> 8);
+    size_t out = wide ? TOUCHBAR_CAST_WIDE_REGION_META : TOUCHBAR_CAST_REGION_META;
+    if (columns == width) {
         const size_t size = pack(rgb565, (size_t)rows * columns, data + out, sizeof data - out);
         if (!size) return 0;
         out += size;
     } else {
         for (size_t y = 0; y < rows; ++y) {
-            const uint8_t *start = rgb565 + y * TOUCHBAR_CAST_COLOR_STRIDE + column * 2;
+            const uint8_t *start = rgb565 + (y * width + column) * 2;
             const size_t size = pack(start, columns, data + out, sizeof data - out);
             if (!size) return 0;
             out += size;
         }
     }
-    return encode(TOUCHBAR_CAST_COLOR_REGION, data, out, wire, capacity);
+    return encode(kind, data, out, wire, capacity);
 }
 
-bool touchbar_cast_dirty_span(const uint8_t *current, const uint8_t *previous,
-                              uint8_t rows, uint8_t *column, uint8_t *columns) {
+size_t touchbar_cast_encode_region(uint16_t sequence, uint16_t row, uint8_t rows,
+                                  uint8_t column, uint8_t columns, const uint8_t *rgb565,
+                                  uint8_t *wire, size_t capacity) {
+    if (!rgb565 || !valid_rows(row, rows) || !valid_columns(column, columns)) return 0;
+    return encode_region(TOUCHBAR_CAST_COLOR_REGION, sequence, row, rows, column, columns, rgb565, wire, capacity);
+}
+
+size_t touchbar_cast_encode_wide_region(uint16_t sequence, uint16_t row, uint8_t rows,
+                                       uint16_t column, uint16_t columns, const uint8_t *rgb565,
+                                       uint8_t *wire, size_t capacity) {
+    if (!rgb565 || !valid_wide_region(row, rows, column, columns)) return 0;
+    return encode_region(TOUCHBAR_CAST_WIDE_REGION, sequence, row, rows, column, columns, rgb565, wire, capacity);
+}
+
+static bool dirty_span(const uint8_t *current, const uint8_t *previous, uint8_t rows,
+                       unsigned width, uint16_t *column, uint16_t *columns) {
     if (!current || !previous || !rows || !column || !columns) return false;
-    if (memcmp(current, previous, (size_t)rows * TOUCHBAR_CAST_COLOR_STRIDE) == 0) return false;
-    unsigned left = TOUCHBAR_CAST_COLOR_WIDTH, right = 0;
+    const size_t stride = width * 2;
+    if (memcmp(current, previous, (size_t)rows * stride) == 0) return false;
+    unsigned left = width, right = 0;
     for (unsigned y = 0; y < rows; ++y) {
-        if (memcmp(current, previous, TOUCHBAR_CAST_COLOR_STRIDE)) {
-            unsigned first = 0, end = TOUCHBAR_CAST_COLOR_WIDTH;
+        if (memcmp(current, previous, stride)) {
+            unsigned first = 0, end = width;
             while (first < left && memcmp(current + first * 2, previous + first * 2, 2) == 0) ++first;
             while (end > right && memcmp(current + (end - 1) * 2, previous + (end - 1) * 2, 2) == 0) --end;
             if (first < left) left = first;
             if (end > right) right = end;
         }
-        current += TOUCHBAR_CAST_COLOR_STRIDE;
-        previous += TOUCHBAR_CAST_COLOR_STRIDE;
+        current += stride;
+        previous += stride;
     }
     left &= ~1u;
     right = (right + 1) & ~1u;
-    *column = (uint8_t)left;
-    *columns = (uint8_t)(right - left);
+    *column = (uint16_t)left;
+    *columns = (uint16_t)(right - left);
     return true;
+}
+
+bool touchbar_cast_dirty_span(const uint8_t *current, const uint8_t *previous,
+                              uint8_t rows, uint8_t *column, uint8_t *columns) {
+    uint16_t x, count;
+    if (!column || !columns || !dirty_span(current, previous, rows, TOUCHBAR_CAST_COLOR_WIDTH, &x, &count))
+        return false;
+    *column = (uint8_t)x;
+    *columns = (uint8_t)count;
+    return true;
+}
+
+bool touchbar_cast_wide_dirty_span(const uint8_t *current, const uint8_t *previous,
+                                   uint8_t rows, uint16_t *column, uint16_t *columns) {
+    return dirty_span(current, previous, rows, TOUCHBAR_CAST_WIDE_WIDTH, column, columns);
 }
 
 bool touchbar_cast_unpack(const uint8_t *packed, size_t packed_size, uint8_t *rgb565, size_t rgb_size) {
@@ -214,8 +256,11 @@ bool touchbar_cast_feed(touchbar_cast_decoder_t *decoder, uint8_t byte,
     const touchbar_cast_kind_t kind = (touchbar_cast_kind_t)bytes[3];
     const size_t payload = output - 8;
     const bool region = kind == TOUCHBAR_CAST_COLOR_REGION;
-    if (kind == TOUCHBAR_CAST_COLOR_PACKED || region) {
-        if (payload <= (region ? TOUCHBAR_CAST_REGION_META : TOUCHBAR_CAST_PACKED_META) ||
+    const bool wide = kind == TOUCHBAR_CAST_WIDE_REGION;
+    if (kind == TOUCHBAR_CAST_COLOR_PACKED || region || wide) {
+        const size_t meta_size = wide ? TOUCHBAR_CAST_WIDE_REGION_META :
+            region ? TOUCHBAR_CAST_REGION_META : TOUCHBAR_CAST_PACKED_META;
+        if (payload <= meta_size ||
             payload > TOUCHBAR_CAST_FRAME_BYTES) return false;
     } else if (payload != payload_size(kind)) return false;
 
@@ -229,9 +274,21 @@ bool touchbar_cast_feed(touchbar_cast_decoder_t *decoder, uint8_t byte,
     if (~crc != expected) return false;
 #endif
     uint16_t row = 0, sequence = 0;
-    uint8_t rows = 0, column = 0, columns = 0;
+    uint8_t rows = 0;
+    uint16_t column = 0, columns = 0;
     size_t meta = 0;
-    if (kind == TOUCHBAR_CAST_COLOR_BAND || kind == TOUCHBAR_CAST_COLOR_PACKED || region) {
+    if (kind == TOUCHBAR_CAST_WIDE_PRESENT || wide) {
+        sequence = (uint16_t)(bytes[4] | (bytes[5] << 8));
+        meta = 2;
+        if (wide) {
+            row = (uint16_t)(bytes[6] | (bytes[7] << 8));
+            rows = bytes[8];
+            column = (uint16_t)(bytes[9] | (bytes[10] << 8));
+            columns = (uint16_t)(bytes[11] | (bytes[12] << 8));
+            if (!valid_wide_region(row, rows, column, columns)) return false;
+            meta = TOUCHBAR_CAST_WIDE_REGION_META;
+        }
+    } else if (kind == TOUCHBAR_CAST_COLOR_BAND || kind == TOUCHBAR_CAST_COLOR_PACKED || region) {
         row = (uint16_t)(bytes[6] | (bytes[7] << 8));
         if (row >= TOUCHBAR_CAST_COLOR_HEIGHT) return false;
         sequence = (uint16_t)(bytes[4] | (bytes[5] << 8));

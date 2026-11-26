@@ -9,7 +9,8 @@ typedef void (*DFRStatusSetter)(int);
 typedef CGSize (*DFRScreenSizeGetter)(void);
 typedef void (*DFRMouseEventPoster)(NSEventType, CGPoint);
 
-enum { CaptureSlots = 3, PassportSideMargin = 6, PassportVerticalMargin = 10, PassportRowGap = 6 };
+enum { CaptureSlots = 3, PassportSideMargin = 6, PassportVerticalMargin = 10, PassportRowGap = 6,
+       WideSideMargin = 4, WideVerticalMargin = 4, WideRowGap = 4, WideRowHeight = 82 };
 
 typedef NS_OPTIONS(NSUInteger, DFRFrameOptions) {
     DFRFrameMatte = 1 << 0,
@@ -126,7 +127,7 @@ static CGImageRef copyButtonArtwork(CGImageRef image, const VerticalControls *co
 }
 
 static CompactStrip measureStrip(CGImageRef image, CompactStrip *groups, CompactStripCuts *cuts,
-                                 VerticalControls *verticalControls, PassportRows *passportRows) {
+                                 VerticalControls *verticalControls, PassportRows *passportRows, PassportRows *wideRows) {
     size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space,
@@ -146,6 +147,9 @@ static CompactStrip measureStrip(CGImageRef image, CompactStrip *groups, Compact
     *passportRows = compact_strip_passport_rows(&passportButtons, height,
         TOUCHBAR_CAST_COLOR_WIDTH - 2 * PassportSideMargin, TOUCHBAR_CAST_COLOR_HEIGHT - 2 * PassportVerticalMargin,
         PassportRowGap);
+    *wideRows = compact_strip_passport_rows(&passportButtons, height,
+        TOUCHBAR_CAST_WIDE_WIDTH - 2 * WideSideMargin,
+        TOUCHBAR_CAST_WIDE_HEIGHT - 2 * WideVerticalMargin, WideRowGap);
     CGContextRelease(canvas);
     return strip;
 }
@@ -203,6 +207,7 @@ static BOOL sameCapturePixels(NSData *first, NSData *second) {
     CompactStripCuts cuts;
     VerticalControls verticalControls;
     PassportRows rows;
+    PassportRows wideRows;
 }
 @end
 
@@ -235,6 +240,7 @@ static BOOL sameCapturePixels(NSData *first, NSData *second) {
         decoded->cuts = _previous->cuts;
         decoded->verticalControls = _previous->verticalControls;
         decoded->rows = _previous->rows;
+        decoded->wideRows = _previous->wideRows;
     } else {
         CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)bytes, NULL);
         if (!source) return nil;
@@ -248,7 +254,7 @@ static BOOL sameCapturePixels(NSData *first, NSData *second) {
         }
         decoded->image = (__bridge_transfer id)frame;
         decoded->strip = measureStrip(frame, &decoded->groups, &decoded->cuts,
-                                      &decoded->verticalControls, &decoded->rows);
+                                      &decoded->verticalControls, &decoded->rows, &decoded->wideRows);
     }
     CGImageRef frame = (__bridge CGImageRef)decoded->image;
     decoded->options = options;
@@ -281,22 +287,62 @@ static BOOL sameCapturePixels(NSData *first, NSData *second) {
 @end
 
 static CGRect passportRowRect(const PassportRows *rows, NSUInteger row, size_t sourceHeight,
-                              CGSize canvas, CGFloat sideMargin, CGFloat verticalMargin, CGFloat gap) {
+                              CGSize canvas, CGFloat sideMargin, CGFloat verticalMargin, CGFloat gap, CGFloat heightLimit) {
     if (row >= rows->count || !rows->scale_width || !sourceHeight) return CGRectZero;
     const CGFloat availableWidth = canvas.width - 2 * sideMargin;
     const CGFloat gaps = gap * (rows->count - 1);
-    const CGFloat slotHeight = floor(MIN(availableWidth * sourceHeight / rows->scale_width,
-        (canvas.height - 2 * verticalMargin - gaps) / rows->count));
+    const CGFloat fit = MIN(availableWidth * sourceHeight / rows->scale_width,
+        (canvas.height - 2 * verticalMargin - gaps) / rows->count);
+    const CGFloat slotHeight = floor(heightLimit > 0 ? MIN(fit, heightLimit) : fit);
     const size_t sourceWidth = rows->spans[row].end - rows->spans[row].start;
     const CGFloat rowHeight = floor(MIN(slotHeight, availableWidth * sourceHeight / sourceWidth));
-    const CGFloat width = sourceWidth * rowHeight / sourceHeight;
+    const CGFloat measuredWidth = sourceWidth * rowHeight / sourceHeight;
+    const CGFloat width = heightLimit > 0 ? floor(measuredWidth) : measuredWidth;
     const CGFloat bottom = floor((canvas.height - rows->count * slotHeight - gaps) / 2);
     const CGFloat y = bottom + (rows->count - 1 - row) * (slotHeight + gap) + floor((slotHeight - rowHeight) / 2);
     return CGRectMake(sideMargin, y, width, rowHeight);
 }
 
+@interface DFRWideCastFrame ()
+- (instancetype)initWithPixels:(NSData *)pixels rows:(PassportRows)rows imageSize:(CGSize)imageSize;
+- (BOOL)sourceRowAtPanelPoint:(CGPoint)point rect:(CGRect *)rect span:(CompactStripSpan *)span;
+@property (nonatomic, readonly) CGSize imageSize;
+@end
+
+@implementation DFRWideCastFrame {
+    PassportRows _rows;
+}
+- (instancetype)initWithPixels:(NSData *)pixels rows:(PassportRows)rows imageSize:(CGSize)imageSize {
+    self = [super init];
+    if (self) {
+        _pixels = pixels;
+        _rows = rows;
+        _imageSize = imageSize;
+    }
+    return self;
+}
+- (BOOL)hasSameLayoutAsFrame:(DFRWideCastFrame *)frame {
+    return CGSizeEqualToSize(_imageSize, frame->_imageSize) &&
+        _rows.count == frame->_rows.count && _rows.scale_width == frame->_rows.scale_width &&
+        memcmp(_rows.spans, frame->_rows.spans, _rows.count * sizeof _rows.spans[0]) == 0;
+}
+- (BOOL)sourceRowAtPanelPoint:(CGPoint)point rect:(CGRect *)rect span:(CompactStripSpan *)span {
+    const CGSize size = CGSizeMake(TOUCHBAR_CAST_WIDE_WIDTH, TOUCHBAR_CAST_WIDE_HEIGHT);
+    for (NSUInteger i = 0; i < _rows.count; ++i) {
+        CGRect row = passportRowRect(&_rows, i, (size_t)_imageSize.height, size,
+                                     WideSideMargin, WideVerticalMargin, WideRowGap, WideRowHeight);
+        if (CGRectContainsPoint(row, point)) {
+            *rect = row;
+            *span = _rows.spans[i];
+            return YES;
+        }
+    }
+    return NO;
+}
+@end
+
 static void drawPassportRows(CGContextRef canvas, CGImageRef image, const PassportRows *rows,
-                             CGSize size, CGFloat sideMargin, CGFloat verticalMargin, CGFloat gap) {
+                             CGSize size, CGFloat sideMargin, CGFloat verticalMargin, CGFloat gap, CGFloat heightLimit) {
     const size_t sourceHeight = CGImageGetHeight(image);
     CGContextSetInterpolationQuality(canvas, kCGInterpolationMedium);
     for (NSUInteger row = 0; row < rows->count; ++row) {
@@ -304,7 +350,12 @@ static void drawPassportRows(CGContextRef canvas, CGImageRef image, const Passpo
         CGImageRef slice = CGImageCreateWithImageInRect(image,
             CGRectMake(span.start, 0, span.end - span.start, sourceHeight));
         if (!slice) continue;
-        CGContextDrawImage(canvas, passportRowRect(rows, row, sourceHeight, size, sideMargin, verticalMargin, gap), slice);
+        const CGRect rect = passportRowRect(rows, row, sourceHeight, size, sideMargin, verticalMargin, gap, heightLimit);
+        if (heightLimit > 0) {
+            const BOOL oneToOne = rect.size.width == span.end - span.start && rect.size.height == sourceHeight;
+            CGContextSetInterpolationQuality(canvas, oneToOne ? kCGInterpolationNone : kCGInterpolationHigh);
+        }
+        CGContextDrawImage(canvas, rect, slice);
         CGImageRelease(slice);
     }
 }
@@ -317,7 +368,7 @@ static NSData *encodeMonochromePassportFrame(CGImageRef image, const PassportRow
     if (!canvas) return nil;
     CGContextSetGrayFillColor(canvas, 0, 1);
     CGContextFillRect(canvas, CGRectMake(0, 0, width, height));
-    drawPassportRows(canvas, image, rows, CGSizeMake(width, height), 3, 3, 2);
+    drawPassportRows(canvas, image, rows, CGSizeMake(width, height), 3, 3, 2, 0);
 
     NSMutableData *output = [NSMutableData dataWithLength:TOUCHBAR_CAST_FRAME_BYTES];
     uint8_t *packed = output.mutableBytes;
@@ -334,8 +385,9 @@ static NSData *encodeMonochromePassportFrame(CGImageRef image, const PassportRow
     return output;
 }
 
-static NSData *encodeColorPassportFrame(CGImageRef image, const PassportRows *rows) {
-    const int width = TOUCHBAR_CAST_COLOR_WIDTH, height = TOUCHBAR_CAST_COLOR_HEIGHT;
+static NSData *encodeColorPassportFrame(CGImageRef image, const PassportRows *rows, BOOL wide) {
+    const int width = wide ? TOUCHBAR_CAST_WIDE_WIDTH : TOUCHBAR_CAST_COLOR_WIDTH;
+    const int height = wide ? TOUCHBAR_CAST_WIDE_HEIGHT : TOUCHBAR_CAST_COLOR_HEIGHT;
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef canvas = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space,
         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
@@ -344,9 +396,10 @@ static NSData *encodeColorPassportFrame(CGImageRef image, const PassportRows *ro
     CGContextSetRGBFillColor(canvas, 0, 0, 0, 1);
     CGContextFillRect(canvas, CGRectMake(0, 0, width, height));
     drawPassportRows(canvas, image, rows, CGSizeMake(width, height),
-                     PassportSideMargin, PassportVerticalMargin, PassportRowGap);
+                     wide ? WideSideMargin : PassportSideMargin, wide ? WideVerticalMargin : PassportVerticalMargin,
+                     wide ? WideRowGap : PassportRowGap, wide ? WideRowHeight : 0);
 
-    NSMutableData *output = [NSMutableData dataWithLength:TOUCHBAR_CAST_COLOR_FRAME_BYTES];
+    NSMutableData *output = [NSMutableData dataWithLength:wide ? TOUCHBAR_CAST_WIDE_FRAME_BYTES : TOUCHBAR_CAST_COLOR_FRAME_BYTES];
     uint8_t *packed = output.mutableBytes;
     const uint8_t *rgba = CGBitmapContextGetData(canvas);
     for (int i = 0; i < width * height; ++i) {
@@ -362,6 +415,7 @@ static NSData *encodeColorPassportFrame(CGImageRef image, const PassportRows *ro
 typedef NS_ENUM(NSUInteger, PassportCastFormat) {
     PassportCastMonochrome,
     PassportCastColor,
+    PassportCastWide,
     PassportCastFormatCount,
 };
 
@@ -382,9 +436,9 @@ static dispatch_queue_t passportEncodingQueue(void) {
 @implementation PassportFrameEncoder
 
 - (NSData *)encode:(CGImageRef)image format:(PassportCastFormat)format rows:(PassportRows)rows {
-    return format == PassportCastColor
-        ? encodeColorPassportFrame(image, &rows)
-        : encodeMonochromePassportFrame(image, &rows);
+    return format == PassportCastMonochrome
+        ? encodeMonochromePassportFrame(image, &rows)
+        : encodeColorPassportFrame(image, &rows, format == PassportCastWide);
 }
 @end
 
@@ -709,6 +763,12 @@ typedef struct {
     PassportFrameEncoder *_encoder;
     id _encodedSources[PassportCastFormatCount];
     NSData *_encodedFrames[PassportCastFormatCount];
+    DFRWideCastFrame *_wideSnapshot;
+    CGRect _widePressedRect;
+    CompactStripSpan _widePressedSpan;
+    CGFloat _widePressedSourceWidth;
+    CGPoint _widePressedPoint;
+    BOOL _wideTouchDown;
     BOOL _encodingPassportFrame;
     NSTimeInterval _touchRefreshUntil;
     NSUInteger _frameCount;
@@ -984,7 +1044,7 @@ typedef struct {
 }
 
 - (BOOL)dockTouchActive {
-    if (_touchDown || _dockPointerDown) return YES;
+    if (_touchDown || _wideTouchDown || _dockPointerDown) return YES;
     for (DFRMirrorView *overlay in _dockOverlays)
         if (overlay->_touchDown || overlay->_dockPointerDown) return YES;
     return NO;
@@ -1303,7 +1363,7 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
     const CGSize canvas = CGSizeMake(TOUCHBAR_CAST_COLOR_WIDTH, TOUCHBAR_CAST_COLOR_HEIGHT);
     CGFloat zoom = MIN(NSWidth(bounds) / canvas.width, NSHeight(bounds) / canvas.height);
     CGRect row = passportRowRect(&_passportRows, index, (size_t)_frameSize.height, canvas,
-                                PassportSideMargin, PassportVerticalMargin, PassportRowGap);
+                                PassportSideMargin, PassportVerticalMargin, PassportRowGap, 0);
     return NSMakeRect(NSMidX(bounds) - canvas.width * zoom / 2 + row.origin.x * zoom,
                       NSMidY(bounds) - canvas.height * zoom / 2 + row.origin.y * zoom,
                       row.size.width * zoom, row.size.height * zoom);
@@ -1323,6 +1383,7 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
 
 - (void)resetPassportEncoder {
     _encoder = nil;
+    _wideSnapshot = nil;
     _encodingPassportFrame = NO;
     for (NSUInteger format = 0; format < PassportCastFormatCount; ++format) {
         _encodedSources[format] = nil;
@@ -1337,13 +1398,14 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
         [_capture boost];
     }
     id source = _frame;
-    if (!source || _frameSize.width < PassportRowCount || _frameSize.height <= 0) return nil;
+    if (!source || !_presentedCapture || _frameSize.width < PassportRowCount || _frameSize.height <= 0) return nil;
     if (_encodingPassportFrame || _encodedSources[format] == source) return _encodedFrames[format];
 
     if (!_encoder) _encoder = [PassportFrameEncoder new];
     PassportFrameEncoder *encoder = _encoder;
     _encodingPassportFrame = YES;
-    PassportRows rows = _passportRows;
+    PassportRows rows = format == PassportCastWide ? _presentedCapture->wideRows : _passportRows;
+    const CGSize sourceSize = _frameSize;
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(passportEncodingQueue(), ^{
@@ -1354,6 +1416,8 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
             view->_encodingPassportFrame = NO;
             view->_encodedSources[format] = source;
             view->_encodedFrames[format] = frame;
+            if (format == PassportCastWide)
+                view->_wideSnapshot = frame ? [[DFRWideCastFrame alloc] initWithPixels:frame rows:rows imageSize:sourceSize] : nil;
         });
     });
     return _encodedFrames[format];
@@ -1362,6 +1426,48 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
 - (NSData *)passportCastFrame { return [self passportFrameWithFormat:PassportCastMonochrome]; }
 
 - (NSData *)passportColorCastFrame { return [self passportFrameWithFormat:PassportCastColor]; }
+
+- (NSData *)passportWideCastFrame { return [self passportFrameWithFormat:PassportCastWide]; }
+- (DFRWideCastFrame *)passportWideCastSnapshot {
+    [self passportFrameWithFormat:PassportCastWide];
+    return _wideSnapshot;
+}
+
+- (void)postWideTouch:(DFRWideTouchPhase)phase at:(CGPoint)point frame:(DFRWideCastFrame *)frame {
+    if (phase == DFRWideTouchPhaseCancelled) {
+        if (_wideTouchDown && _postMouseEvent) _postMouseEvent(NSEventTypeLeftMouseUp, _widePressedPoint);
+        _wideTouchDown = NO;
+        return;
+    }
+    if (!self.supportsVirtualTouchInput) return;
+    const CGSize screen = _getScreenSize();
+    if (screen.width <= 0 || screen.height <= 0) return;
+    // Convert physical top-left pixel coordinates into the layout's bottom-left space.
+    const CGPoint position = CGPointMake(point.x + 0.5, TOUCHBAR_CAST_WIDE_HEIGHT - point.y - 0.5);
+    if (phase == DFRWideTouchPhaseBegan) {
+        if ([self dockTouchActive] || !frame || !CGPreflightPostEventAccess() ||
+            ![frame sourceRowAtPanelPoint:position rect:&_widePressedRect span:&_widePressedSpan]) return;
+        _widePressedSourceWidth = frame.imageSize.width;
+        _wideTouchDown = YES;
+    } else if (!_wideTouchDown) return;
+
+    const CGFloat insetX = (position.x - CGRectGetMinX(_widePressedRect)) / CGRectGetWidth(_widePressedRect);
+    const CGFloat insetY = (position.y - CGRectGetMinY(_widePressedRect)) / CGRectGetHeight(_widePressedRect);
+    const CGFloat rawX = _widePressedSpan.start + MIN(MAX(insetX, 0), 1) * (_widePressedSpan.end - _widePressedSpan.start);
+    const CGFloat sourceX = MIN(rawX, _widePressedSpan.end - 0.5);
+    _widePressedPoint = CGPointMake(sourceX / _widePressedSourceWidth * screen.width,
+                                    MIN(MAX(insetY, 0), 1) * screen.height);
+    const NSEventType type = phase == DFRWideTouchPhaseBegan ? NSEventTypeLeftMouseDown :
+        phase == DFRWideTouchPhaseEnded ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged;
+    _postMouseEvent(type, _widePressedPoint);
+    if (phase == DFRWideTouchPhaseEnded) _wideTouchDown = NO;
+    const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (phase != DFRWideTouchPhaseMoved || now >= _touchRefreshUntil - 0.35) {
+        _touchRefreshUntil = now + 0.75;
+        _nextCompactCheck = 0;
+        [self requestInteractiveRefresh];
+    }
+}
 
 - (void)updateImageGeometry {
     [self layoutImageRebuildingStrip:YES];
@@ -1588,9 +1694,9 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
 }
 
 - (void)postTouchForEvent:(NSEvent *)event {
-    if (!self.supportsVirtualTouchInput || !_frame) return;
-
     DFRMirrorView *owner = _frameSource ?: self;
+    if (!self.supportsVirtualTouchInput || !_frame || owner->_wideTouchDown) return;
+
     CGSize screenSize = owner->_getScreenSize();
     NSPoint location = [self convertPoint:event.locationInWindow fromView:nil];
     if (screenSize.width <= 0 || screenSize.height <= 0) return;
@@ -1710,6 +1816,7 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
 }
 
 - (void)endTouch {
+    [self postWideTouch:DFRWideTouchPhaseCancelled at:CGPointZero frame:nil];
     _dockPointerDown = nil;
     _pressedVerticalScroll = (CompactStripSpan){0};
     if (_touchDown) {

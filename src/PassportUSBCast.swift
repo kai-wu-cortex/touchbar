@@ -4,7 +4,7 @@ import IOKit
 
 @MainActor
 final class PassportUSBCast {
-    private enum Mode: Int { case monochrome, color, fastColor, pipelined }
+    private enum Mode: Int { case monochrome, color, fastColor, pipelined, widescreen }
 
     private var fd: Int32 = -1
     private var connectionID: UInt64 = 0
@@ -13,6 +13,14 @@ final class PassportUSBCast {
     private var writer: DispatchSourceWrite?
     private var frame: (() -> Data?)?
     private var colorFrame: (() -> Data?)?
+    private var wideFrame: (() -> DFRWideCastFrame?)?
+    private var wideTouch: ((DFRWideTouchPhase, CGPoint, DFRWideCastFrame?) -> Void)?
+    private var previousWideSnapshot: DFRWideCastFrame?
+    private var pendingWideSnapshot: DFRWideCastFrame?
+    private var visibleWideSnapshots: [(sequence: UInt16, frame: DFRWideCastFrame)] = []
+    private var wideTouchCapable = false
+    private var lastWideTouch: TimeInterval?
+    private var wideCommit: UInt16?
     private var mode: Mode?
     private var packet = [UInt8](repeating: 0, count: Int(TOUCHBAR_CAST_WIRE_MAX))
     private var packetLength = 0
@@ -37,7 +45,7 @@ final class PassportUSBCast {
     var isActive: Bool { fd >= 0 }
     private var linkStatus: String?
     var status: String? {
-        guard mode == .pipelined, live, let linkStatus else { return linkStatus }
+        guard (mode == .pipelined || mode == .widescreen), live, let linkStatus else { return linkStatus }
         let now = ProcessInfo.processInfo.systemUptime
         let count = presentedFrames.filter { now - $0 <= 2 }.count
         return linkStatus + (count == 0 ? " · 画面静止" : String(format: " · 更新 %.1f fps", Double(count) / 2))
@@ -67,7 +75,9 @@ final class PassportUSBCast {
         return paths.sorted()
     }
 
-    func start(port: String, colorFrame: (() -> Data?)? = nil, frame: @escaping () -> Data?) {
+    func start(port: String, colorFrame: (() -> Data?)? = nil, wideFrame: (() -> DFRWideCastFrame?)? = nil,
+               wideTouch: ((DFRWideTouchPhase, CGPoint, DFRWideCastFrame?) -> Void)? = nil,
+               frame: @escaping () -> Data?) {
         stop()
         let serial = open(port, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard serial >= 0 else {
@@ -93,7 +103,9 @@ final class PassportUSBCast {
         fd = serial
         self.frame = frame
         self.colorFrame = colorFrame
-        linkStatus = "等待 Passport 打开 TOUCH BAR"
+        self.wideFrame = wideFrame
+        self.wideTouch = wideTouch
+        linkStatus = "等待设备打开 TOUCH BAR"
         let connection = connectionID
         let reader = DispatchSource.makeReadSource(fileDescriptor: serial, queue: .main)
         reader.setEventHandler { [weak self] in
@@ -121,13 +133,16 @@ final class PassportUSBCast {
         fd = -1
         frame = nil
         colorFrame = nil
+        wideFrame = nil
         line.removeAll(keepingCapacity: true)
         resetLink()
+        wideTouch = nil
         linkStatus = nil
     }
 
     private func resetLink() {
         mode = nil
+        wideTouchCapable = false
         packetLength = 0
         offset = 0
         lastReply = nil
@@ -145,6 +160,11 @@ final class PassportUSBCast {
         colorPrevious = nil
         colorRow = 0
         colorChanged = false
+        wideCommit = nil
+        pendingWideSnapshot = nil
+        previousWideSnapshot = nil
+        visibleWideSnapshots.removeAll(keepingCapacity: true)
+        cancelWideTouch()
         presentedFrames.removeAll(keepingCapacity: true)
         pendingBands.removeAll(keepingCapacity: true)
     }
@@ -154,12 +174,14 @@ final class PassportUSBCast {
         readReplies(now: now)
         guard isActive else { return }
 
+        if let lastWideTouch, now - lastWideTouch >= 0.65 { cancelWideTouch() }
         let missingBand = pendingBands.first.map { now - $0.enqueued > 0.6 } ?? false
         if lastReply.map({ now - $0 > 2 }) == true || missingBand {
             resetLink()
-            linkStatus = "等待 Passport 打开 TOUCH BAR"
+            linkStatus = "等待设备打开 TOUCH BAR"
         }
-        for _ in 0..<Int(TOUCHBAR_CAST_PIPE_WINDOW) {
+        let burst = wideTouchCapable ? TOUCHBAR_CAST_WIDE_WINDOW : TOUCHBAR_CAST_PIPE_WINDOW
+        for _ in 0..<Int(burst) {
             if offset == packetLength {
                 offset = 0
                 packetLength = 0
@@ -196,8 +218,11 @@ final class PassportUSBCast {
         switch mode {
         case .none:
             guard now >= nextHello else { return }
-            let probes = [TOUCHBAR_CAST_HELLO_PIPE, TOUCHBAR_CAST_HELLO_FAST, TOUCHBAR_CAST_HELLO_COLOR, TOUCHBAR_CAST_HELLO]
-            enqueue(colorFrame == nil ? TOUCHBAR_CAST_HELLO : probes[helloCount % probes.count])
+            var probes: [touchbar_cast_kind_t] = []
+            if wideFrame != nil { probes.append(TOUCHBAR_CAST_HELLO_WIDE) }
+            if colorFrame != nil { probes += [TOUCHBAR_CAST_HELLO_PIPE, TOUCHBAR_CAST_HELLO_FAST, TOUCHBAR_CAST_HELLO_COLOR] }
+            probes.append(TOUCHBAR_CAST_HELLO)
+            enqueue(probes[helloCount % probes.count])
             helloCount += 1
             nextHello = now + 0.5
 
@@ -210,17 +235,20 @@ final class PassportUSBCast {
                 nextFrame = now + 0.10
             }
 
-        case .color, .fastColor, .pipelined:
-            let window = mode == .pipelined ? Int(TOUCHBAR_CAST_PIPE_WINDOW) : 1
+        case .color, .fastColor, .pipelined, .widescreen:
+            let window = wideTouchCapable ? Int(TOUCHBAR_CAST_WIDE_WINDOW) :
+                mode == .pipelined || mode == .widescreen ? Int(TOUCHBAR_CAST_PIPE_WINDOW) : 1
             guard pendingBands.count < window else { return }
             if mode == .color, now >= nextFastProbe {
                 enqueue(TOUCHBAR_CAST_HELLO_FAST)
                 nextFastProbe = now + 2
             } else if queueColorBand(now: now) {
                 return
-            } else if pendingBands.isEmpty, now >= nextColorHello {
-                enqueue(mode == .pipelined ? TOUCHBAR_CAST_HELLO_PIPE : mode == .fastColor
-                        ? TOUCHBAR_CAST_HELLO_FAST : TOUCHBAR_CAST_HELLO_COLOR)
+            } else if pendingBands.isEmpty, colorCurrent == nil, now >= nextColorHello {
+                let hello = mode == .widescreen ? TOUCHBAR_CAST_HELLO_WIDE :
+                    mode == .pipelined ? TOUCHBAR_CAST_HELLO_PIPE :
+                    mode == .fastColor ? TOUCHBAR_CAST_HELLO_FAST : TOUCHBAR_CAST_HELLO_COLOR
+                enqueue(hello)
                 nextColorHello = now + 0.65
             }
         }
@@ -232,12 +260,23 @@ final class PassportUSBCast {
     }
 
     private func queueColorBand(now: TimeInterval) -> Bool {
-        let pipelined = mode == .pipelined
+        let wide = mode == .widescreen
+        let pipelined = mode == .pipelined || wide
         let fast = pipelined || mode == .fastColor
         if colorCurrent == nil {
-            guard now >= nextFrame, let frame = colorFrame?(),
-                  frame.count == Int(TOUCHBAR_CAST_COLOR_FRAME_BYTES) else { return false }
-            colorCurrent = frame
+            guard now >= nextFrame else { return false }
+            if wide {
+                guard let snapshot = wideFrame?(), snapshot.pixels.count == Int(TOUCHBAR_CAST_WIDE_FRAME_BYTES) else { return false }
+                if snapshot === previousWideSnapshot {
+                    nextFrame = now + 1.0 / 30
+                    return false
+                }
+                colorCurrent = snapshot.pixels
+                pendingWideSnapshot = snapshot
+            } else {
+                guard let frame = colorFrame?(), frame.count == Int(TOUCHBAR_CAST_COLOR_FRAME_BYTES) else { return false }
+                colorCurrent = frame
+            }
             colorRow = 0
             colorChanged = false
             let period = pipelined ? 1.0 / 30 : fast ? 0.04 : 0.08
@@ -246,8 +285,8 @@ final class PassportUSBCast {
             nextFrame = nextFrame > 0 && now - nextFrame < period ? nextFrame + period : now + period
         }
         guard let image = colorCurrent else { return false }
-        let stride = Int(TOUCHBAR_CAST_COLOR_STRIDE)
-        let height = Int(TOUCHBAR_CAST_COLOR_HEIGHT)
+        let stride = Int(wide ? TOUCHBAR_CAST_WIDE_STRIDE : TOUCHBAR_CAST_COLOR_STRIDE)
+        let height = Int(wide ? TOUCHBAR_CAST_WIDE_HEIGHT : TOUCHBAR_CAST_COLOR_HEIGHT)
         let step = fast ? 1 : Int(TOUCHBAR_CAST_COLOR_ROWS)
 
         while colorRow < height {
@@ -258,8 +297,8 @@ final class PassportUSBCast {
                 if pipelined {
                     return colorPrevious?.withUnsafeBytes { previous in
                         let before = previous.bindMemory(to: UInt8.self).baseAddress!.advanced(by: firstByte)
-                        return encodeRegion(row: row, pixels: pixels, previous: before)
-                    } ?? encodeRegion(row: row, pixels: pixels, previous: nil)
+                        return encodeRegion(row: row, pixels: pixels, previous: before, wide: wide)
+                    } ?? encodeRegion(row: row, pixels: pixels, previous: nil, wide: wide)
                 }
                 if let previous = colorPrevious, previous.withUnsafeBytes({
                     memcmp(pixels, $0.baseAddress!.advanced(by: firstByte), step * stride) == 0
@@ -279,7 +318,8 @@ final class PassportUSBCast {
             }
             if sentRows > 0, pipelined {
                 let outstanding = pendingBands.reduce(0) { $0 + $1.bytes }
-                if packetLength + outstanding > Int(TOUCHBAR_CAST_PIPE_WINDOW_BYTES) {
+                let limit = wideTouchCapable ? TOUCHBAR_CAST_WIDE_WINDOW_BYTES : TOUCHBAR_CAST_PIPE_WINDOW_BYTES
+                if packetLength + outstanding > Int(limit) {
                     // Wait for a DMA acknowledgement to return byte credit.
                     packetLength = 0
                     return false
@@ -296,6 +336,21 @@ final class PassportUSBCast {
         }
         // A lost packet must not become the baseline for future deltas.
         guard pendingBands.isEmpty else { return false }
+        let layoutChanged = wideTouchCapable && pendingWideSnapshot.map { next in
+            visibleWideSnapshots.last.map { !next.hasSameLayout(as: $0.frame) } ?? true
+        } == true
+        if wide && (colorChanged || layoutChanged) && wideCommit == nil {
+            let payload = [UInt8(truncatingIfNeeded: sequence), UInt8(sequence >> 8)]
+            payload.withUnsafeBufferPointer { enqueue(TOUCHBAR_CAST_WIDE_PRESENT, $0.baseAddress) }
+            guard packetLength > 0 else { return false }
+            wideCommit = sequence
+            pendingBands.append((sequence, now, packetLength))
+            sequence &+= 1
+            return true
+        }
+        wideCommit = nil
+        if wide { previousWideSnapshot = pendingWideSnapshot }
+        pendingWideSnapshot = nil
         if pipelined && colorChanged {
             presentedFrames.removeAll { now - $0 > 2 }
             presentedFrames.append(now)
@@ -305,9 +360,9 @@ final class PassportUSBCast {
         return false
     }
 
-    private func encodeRegion(row: Int, pixels: UnsafePointer<UInt8>, previous: UnsafePointer<UInt8>?) -> Int {
-        let remaining = Int(TOUCHBAR_CAST_COLOR_HEIGHT) - row
-        let stride = Int(TOUCHBAR_CAST_COLOR_STRIDE)
+    private func encodeRegion(row: Int, pixels: UnsafePointer<UInt8>, previous: UnsafePointer<UInt8>?, wide: Bool) -> Int {
+        let remaining = Int(wide ? TOUCHBAR_CAST_WIDE_HEIGHT : TOUCHBAR_CAST_COLOR_HEIGHT) - row
+        let stride = Int(wide ? TOUCHBAR_CAST_WIDE_STRIDE : TOUCHBAR_CAST_COLOR_STRIDE)
         var rows = min(Int(TOUCHBAR_CAST_PACKED_ROWS), remaining)
         if let previous {
             // Anchor each rectangle to its first changed row, so a small
@@ -322,13 +377,23 @@ final class PassportUSBCast {
             }
         }
         while rows > 0 {
-            var column: UInt8 = 0
-            var columns = UInt8(TOUCHBAR_CAST_COLOR_WIDTH)
-            if let previous, !touchbar_cast_dirty_span(pixels, previous, UInt8(rows), &column, &columns) {
-                return -rows
+            if wide {
+                var column: UInt16 = 0
+                var columns = UInt16(TOUCHBAR_CAST_WIDE_WIDTH)
+                if let previous, !touchbar_cast_wide_dirty_span(pixels, previous, UInt8(rows), &column, &columns) {
+                    return -rows
+                }
+                packetLength = touchbar_cast_encode_wide_region(sequence, UInt16(row), UInt8(rows), column, columns,
+                                                                pixels, &packet, packet.count)
+            } else {
+                var column: UInt8 = 0
+                var columns = UInt8(TOUCHBAR_CAST_COLOR_WIDTH)
+                if let previous, !touchbar_cast_dirty_span(pixels, previous, UInt8(rows), &column, &columns) {
+                    return -rows
+                }
+                packetLength = touchbar_cast_encode_region(sequence, UInt16(row), UInt8(rows), column, columns,
+                                                           pixels, &packet, packet.count)
             }
-            packetLength = touchbar_cast_encode_region(sequence, UInt16(row), UInt8(rows), column, columns,
-                                                       pixels, &packet, packet.count)
             if packetLength > 0 { return rows }
             rows = rows > 3 ? max(3, rows / 2) : rows - 1
         }
@@ -368,9 +433,11 @@ final class PassportUSBCast {
     }
 
     private func acceptReply(_ reply: String, now: TimeInterval) {
-        let readyMode: Mode? = reply == TOUCHBAR_CAST_READY_PIPE ? .pipelined : reply == TOUCHBAR_CAST_READY_FAST
+        let readyMode: Mode? = reply == TOUCHBAR_CAST_READY_WIDE ? .widescreen :
+            reply == TOUCHBAR_CAST_READY_PIPE ? .pipelined : reply == TOUCHBAR_CAST_READY_FAST
             ? .fastColor : reply == TOUCHBAR_CAST_READY_COLOR ? .color : nil
-        if let readyMode, colorFrame != nil, readyMode.rawValue >= (mode?.rawValue ?? 0) {
+        if let readyMode, (readyMode == .widescreen ? wideFrame != nil : colorFrame != nil),
+           readyMode.rawValue >= (mode?.rawValue ?? 0) {
             if mode != readyMode {
                 mode = readyMode
                 resetColorFrame()
@@ -381,6 +448,10 @@ final class PassportUSBCast {
             nextColorHello = now + 0.65
             lastReply = now
             if !live { linkStatus = "已连接 · 等待全彩画面" }
+        } else if reply == TOUCHBAR_CAST_CAP_WIDE_TOUCH, mode == .widescreen {
+            wideTouchCapable = true
+        } else if mode == .widescreen && wideTouchCapable && live && reply.hasPrefix(TOUCHBAR_CAST_TOUCH) {
+            acceptWideTouch(reply, now: now)
         } else if reply == TOUCHBAR_CAST_READY, mode == nil || mode == .monochrome {
             mode = .monochrome
             lastReply = now
@@ -393,10 +464,52 @@ final class PassportUSBCast {
             pendingBands.removeFirst()
             lastReply = now
             nextColorHello = now + 0.65
+            if mode == .widescreen {
+                if pending.sequence == wideCommit, let snapshot = pendingWideSnapshot {
+                    visibleWideSnapshots.append((pending.sequence, snapshot))
+                    if visibleWideSnapshots.count > 6 { visibleWideSnapshots.removeFirst() }
+                    live = true
+                    linkStatus = wideTouchCapable ? "正在投送 Touch Bar · 640 × 172 · 触控" :
+                        "正在投送 Touch Bar · 640 × 172"
+                }
+                return
+            }
             live = true
             linkStatus = mode == .pipelined || mode == .fastColor
                 ? "正在全屏原色投送 · 高速 USB" : "正在全屏原色投送 · USB"
         }
+    }
+
+    private func acceptWideTouch(_ reply: String, now: TimeInterval) {
+        let fields = reply.dropFirst(TOUCHBAR_CAST_TOUCH.count).split(separator: " ")
+        guard fields.count == 4, let sequence = UInt16(fields[0]), let phase = Int(fields[1]),
+              let x = UInt16(fields[2]), let y = UInt16(fields[3]),
+              x < TOUCHBAR_CAST_WIDE_WIDTH, y < TOUCHBAR_CAST_WIDE_HEIGHT else { return }
+
+        let point = CGPoint(x: Int(x), y: Int(y))
+        switch phase {
+        case 0:
+            guard let shown = visibleWideSnapshots.last(where: { $0.sequence == sequence }) else { return }
+            cancelWideTouch()
+            lastWideTouch = now
+            wideTouch?(.began, point, shown.frame)
+        case 1:
+            guard lastWideTouch != nil else { return }
+            lastWideTouch = now
+            wideTouch?(.moved, point, nil)
+        case 2:
+            guard lastWideTouch != nil else { return }
+            lastWideTouch = nil
+            wideTouch?(.ended, point, nil)
+        default:
+            break
+        }
+    }
+
+    private func cancelWideTouch() {
+        guard lastWideTouch != nil else { return }
+        lastWideTouch = nil
+        wideTouch?(.cancelled, .zero, nil)
     }
 
     private func disconnect() {

@@ -6,6 +6,16 @@ struct VerticalSizePreview: Equatable {
     let strip: CGRect
     let buttons: [CGRect]
     let expanded: Bool
+    let notch: SideNotchContour?
+}
+
+@MainActor
+final class VerticalSizePreviewState: ObservableObject {
+    @Published private(set) var value: VerticalSizePreview?
+
+    func update(_ preview: VerticalSizePreview) {
+        if preview != value { value = preview }
+    }
 }
 
 enum ButtonPlateMaterial: String, Codable {
@@ -35,6 +45,7 @@ struct VerticalSizePreferences: Codable, Equatable {
     var buttonSpacing = 0.0
     var horizontalPadding = 8.0
     var verticalPadding = 8.0
+    var notchRadius = SideNotchContour.defaultRadius
 
     init() {}
 
@@ -48,6 +59,7 @@ struct VerticalSizePreferences: Codable, Equatable {
         buttonSpacing = try saved.decode(Double.self, forKey: .buttonSpacing)
         horizontalPadding = try saved.decode(Double.self, forKey: .horizontalPadding)
         verticalPadding = try saved.decode(Double.self, forKey: .verticalPadding)
+        notchRadius = try saved.decodeIfPresent(Double.self, forKey: .notchRadius) ?? SideNotchContour.defaultRadius
     }
 
     var padding: CGSize { CGSize(width: horizontalPadding, height: verticalPadding) }
@@ -68,6 +80,7 @@ struct VerticalSizePreferences: Codable, Equatable {
         result.buttonSpacing = clamp(buttonSpacing, to: Self.spacingRange, fallback: defaults.buttonSpacing)
         result.horizontalPadding = clamp(horizontalPadding, to: Self.paddingRange, fallback: defaults.horizontalPadding)
         result.verticalPadding = clamp(verticalPadding, to: Self.paddingRange, fallback: defaults.verticalPadding)
+        result.notchRadius = clamp(notchRadius, to: SideNotchContour.radiusRange, fallback: defaults.notchRadius)
         return result
     }
 }
@@ -78,7 +91,8 @@ final class VerticalSizeSettings: ObservableObject {
     private static let sizeKey = "verticalSizePercent"
 
     @Published private(set) var preferences: VerticalSizePreferences
-    @Published private(set) var preview: VerticalSizePreview?
+    @Published private(set) var isExpanded = false
+    let preview = VerticalSizePreviewState()
 
     init() {
         let store = UserDefaults.standard
@@ -103,48 +117,27 @@ final class VerticalSizeSettings: ObservableObject {
     }
 
     func updatePreview(_ value: VerticalSizePreview) {
-        if value != preview { preview = value }
+        if isExpanded != value.expanded { isExpanded = value.expanded }
+        preview.update(value)
     }
 }
 
 struct VerticalSizePanel: View {
     @ObservedObject var settings: VerticalSizeSettings
+    let showsNotchRadius: Bool
     let apply: (VerticalSizePreferences) -> Void
     let editingChanged: (Bool) -> Void
     let close: () -> Void
 
+    private var defaults: VerticalSizePreferences {
+        var value = VerticalSizePreferences()
+        if !showsNotchRadius { value.notchRadius = settings.preferences.notchRadius }
+        return value
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("布局预览").font(.headline)
-                    Spacer()
-                    Text("当前屏幕").font(.subheadline).foregroundStyle(.secondary)
-                }
-                preview
-                    .frame(height: 190)
-                    .background {
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Color(nsColor: .controlBackgroundColor))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(.secondary.opacity(0.22))
-                    }
-                HStack(spacing: 6) {
-                    Image(systemName: "rectangle.portrait")
-                        .foregroundStyle(Color.accentColor)
-                        .accessibilityHidden(true)
-                    Text("竖向 Touch Bar")
-                    if let current = settings.preview {
-                        Text(stripDimensions(current.strip))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .font(.caption)
-                .accessibilityElement(children: .combine)
-            }
+            VerticalLayoutPreview(state: settings.preview, showsNotch: showsNotchRadius)
 
             Divider()
 
@@ -165,11 +158,15 @@ struct VerticalSizePanel: View {
                 adjustment("按钮间距", \.buttonSpacing, in: VerticalSizePreferences.spacingRange, unit: " pt")
                 adjustment("左右内边距", \.horizontalPadding, in: VerticalSizePreferences.paddingRange, unit: " pt")
                 adjustment("上下内边距", \.verticalPadding, in: VerticalSizePreferences.paddingRange, unit: " pt")
+                if showsNotchRadius {
+                    adjustment("刘海圆角", \.notchRadius, in: SideNotchContour.radiusRange, unit: " pt")
+                        .help("调整刘海上下两端连接屏幕边缘的曲线。0 pt 为直角。")
+                }
             }
 
             HStack {
-                Button("恢复默认") { apply(VerticalSizePreferences()) }
-                    .disabled(settings.preferences == VerticalSizePreferences() && settings.preview?.expanded != true)
+                Button("恢复默认") { apply(defaults) }
+                    .disabled(settings.preferences == defaults && !settings.isExpanded)
                 Spacer()
                 Button("完成", action: close)
                     .keyboardShortcut(.defaultAction)
@@ -227,8 +224,47 @@ struct VerticalSizePanel: View {
         }
     }
 
+}
+
+private struct VerticalLayoutPreview: View {
+    @ObservedObject var state: VerticalSizePreviewState
+    let showsNotch: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("布局预览").font(.headline)
+                Spacer()
+                Text("当前屏幕").font(.subheadline).foregroundStyle(.secondary)
+            }
+            preview
+                .frame(height: 190)
+                .background {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(.secondary.opacity(0.22))
+                }
+            HStack(spacing: 6) {
+                Image(systemName: "rectangle.portrait")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(showsNotch ? "侧边刘海" : "竖向 Touch Bar")
+                if let current = state.value {
+                    Text(stripDimensions(current.strip))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
     @ViewBuilder private var preview: some View {
-        if let current = settings.preview {
+        if let current = state.value {
             Canvas { context, size in
                 let world = current.screen
                 let inset: CGFloat = 12
@@ -247,8 +283,16 @@ struct VerticalSizePanel: View {
                 var drawing = context
                 drawing.clip(to: outline)
                 let strip = mapped(current.strip)
-                drawing.stroke(Path(roundedRect: strip, cornerRadius: min(4, strip.width / 3)),
-                               with: .color(.accentColor), lineWidth: 1.5)
+                let shape: Path
+                if let notch = current.notch {
+                    let original = notch.path(in: CGRect(origin: .zero, size: current.strip.size))
+                    let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                                                      tx: strip.minX, ty: strip.minY)
+                    shape = Path(original).applying(transform)
+                } else {
+                    shape = Path(roundedRect: strip, cornerRadius: min(4, strip.width / 3))
+                }
+                drawing.stroke(shape, with: .color(.accentColor), lineWidth: 1.5)
                 for button in current.buttons {
                     let rect = mapped(button)
                     if rect.width >= 2 && rect.height >= 1 {
