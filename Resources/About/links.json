@@ -1,0 +1,31 @@
+{
+  "author": "小吴",
+  "xURL": "https://x.com/kylewuai",
+  "xiaohongshuURL": "https://xhslink.com/m/4QniT7kORDD",
+  "wechatImage": "wechat.jpg",
+  "donationURL": null,
+  "donationImage": "support-wechat.jpg",
+  "xiaohongshuImage": "xiaohongshu.jpg",
+  "xiaohongshuName": "小吴折腾AI",
+  "xiaohongshuID": "63576874406",
+  "qrBounds": {
+    "wechat.jpg": [
+      0.16111111,
+      0.189304,
+      0.67950273,
+      0.53492767
+    ],
+    "xiaohongshu.jpg": [
+      0.69444799,
+      0.0713593,
+      0.20819135,
+      0.15259133
+    ],
+    "support-wechat.jpg": [
+      0.29101139,
+      0.42747807,
+      0.41878664,
+      0.31186543
+    ]
+  }
+}

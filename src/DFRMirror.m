@@ -1659,6 +1659,7 @@ static void separateHorizontalButtonPlates(NSMutableArray<NSValue *> *rects) {
     if (!vertical) compactChanged = [self updateCompactMap:decoded resized:geometryChanged];
     geometryChanged |= passport && rowsChanged;
     if (unchanged && !geometryChanged && !compactChanged && !plateGeometryChanged) return;
+    if (!unchanged && self.nativeContentChanged) self.nativeContentChanged();
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (DFRMirrorView *overlay in _dockOverlays)

@@ -270,6 +270,16 @@ final class WindowDragBar: NSView {
 private final class StripShell: NSView {
     private let strip: DFRMirrorView
     private let notchFill = CAShapeLayer()
+    private let morphMask = CAShapeLayer()
+    var frozenContentRect: CGRect? {
+        didSet { if frozenContentRect != oldValue { needsLayout = true } }
+    }
+    var clipsMorphContent = false {
+        didSet {
+            layer?.mask = clipsMorphContent ? morphMask : nil
+            needsLayout = true
+        }
+    }
     var notch: SideNotchContour? {
         didSet {
             if notch != oldValue {
@@ -308,10 +318,22 @@ private final class StripShell: NSView {
             CATransaction.setDisableActions(true)
             notchFill.frame = bounds
             notchFill.path = notch.path(in: notchFill.bounds)
+            if clipsMorphContent {
+                morphMask.frame = bounds
+                morphMask.path = notchFill.path
+            }
             CATransaction.commit()
         }
         let frame = contentRect
         if frame != strip.frame { strip.frame = frame }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if clipsMorphContent {
+            let local = convert(point, from: superview)
+            guard strip.alphaValue > 0.95, notch?.path(in: bounds).contains(local) == true else { return nil }
+        }
+        return super.hitTest(point)
     }
 
     private func updateFill() {
@@ -324,6 +346,7 @@ private final class StripShell: NSView {
     }
 
     var contentRect: CGRect {
+        if let frozenContentRect { return frozenContentRect }
         let ends = notch?.shoulder ?? 0
         return Self.contentRect(in: bounds, padding: CGSize(width: padding.width, height: padding.height + ends))
     }
@@ -367,6 +390,7 @@ final class HoverStripView: NSView, WindowMotionViewport {
         didSet {
             strip.presentation = orientation.presentation
             toolbar.orientation = orientation
+            layer?.masksToBounds = orientation == .sideNotch
             updatePadding()
             updateSilhouette()
             needsLayout = true
@@ -395,6 +419,7 @@ final class HoverStripView: NSView, WindowMotionViewport {
         self.buttons = buttons
         self.stripShell = StripShell(strip: strip, padding: Self.defaultPadding)
         super.init(frame: .zero)
+        wantsLayer = true
         addSubview(stripShell)
         strip.buttonPlatesChanged = { [weak self] in self?.updateButtonPlates() }
         strip.layer?.cornerRadius = 6
@@ -410,6 +435,7 @@ final class HoverStripView: NSView, WindowMotionViewport {
 
         buttons.forEach { toolbar.addSubview($0) }
         notchHandle.isHidden = true
+        notchHandle.visibilityChanged = { [weak self] in self?.refreshGlassAppearance() }
         addSubview(notchHandle)
     }
 
@@ -483,6 +509,7 @@ final class HoverStripView: NSView, WindowMotionViewport {
         toolbar.layer?.backgroundColor = background == .transparent ? NSColor.clear.cgColor : Self.toolbarBackground
         strip.removesBlackBackground = background != .black
         updateButtonPlates()
+        notchHandle.usesLiquidGlass = canShowButtonGlass
         refreshGlassAppearance()
         CATransaction.commit()
         needsLayout = true
@@ -507,6 +534,7 @@ final class HoverStripView: NSView, WindowMotionViewport {
         } else if let host = buttonPlatesHost, !host.isHidden {
             host.isHidden = true
         }
+        buttonPlatesHost?.alphaValue = notchMorph?.contentOpacity(at: motionContentRect ?? bounds) ?? 1
         if glass != buttonGlassVisible {
             buttonGlassVisible = glass
             refreshGlassAppearance()
@@ -521,12 +549,27 @@ final class HoverStripView: NSView, WindowMotionViewport {
             glass.layer?.masksToBounds = false
             glass.layer?.backgroundColor = NSColor.clear.cgColor
         }
-        (window as? LabPanel)?.usesActiveGlass = showingGlass || buttonGlassVisible
+        let handleGlass = orientation == .sideNotch && canShowButtonGlass && notchHandle.showsHandle
+        (window as? LabPanel)?.usesActiveGlass = showingGlass || buttonGlassVisible || handleGlass
     }
 
     private(set) var motionContentRect: CGRect?
+    private var notchMorph: SideNotchMorph?
     var motionNotchRadius: Double? { stripShell.notch?.radius }
     var motionLayoutChanged: (() -> Void)?
+
+    func prepareNotchMorph(_ morph: SideNotchMorph?) {
+        notchMorph = morph
+        stripShell.clipsMorphContent = morph != nil
+        if morph == nil {
+            stripShell.frozenContentRect = nil
+            stripShell.alphaValue = 1
+            strip.alphaValue = 1
+            buttonPlatesHost?.alphaValue = 1
+            notchHandle.alphaValue = 1
+            toolbar.isHidden = !controlsVisible
+        }
+    }
 
     func presentMotionContent(in rect: CGRect?, notchRadius: Double?) {
         let radiusChanged = notchRadius.map { $0 != motionNotchRadius } ?? false
@@ -543,6 +586,15 @@ final class HoverStripView: NSView, WindowMotionViewport {
     }
 
     private func layoutStrip(in area: CGRect) {
+        if let morph = notchMorph {
+            stripShell.frozenContentRect = morph.nativeContentRect(at: area, padding: stripShell.padding)
+            stripShell.alphaValue = morph.shellOpacity(at: area)
+            let opacity = morph.contentOpacity(at: area)
+            strip.alphaValue = opacity
+            buttonPlatesHost?.alphaValue = opacity
+            notchHandle.alphaValue = opacity
+            toolbar.isHidden = opacity < 0.999 || !controlsVisible
+        }
         let offset = Self.controlsClearance
         if orientation.hasSideControls {
             let onLeftEdge = stripShell.notch?.edge == .left
@@ -550,13 +602,17 @@ final class HoverStripView: NSView, WindowMotionViewport {
             let clearance = stripShell.notch == nil ? 0 : SideNotchHandle.bottomClearance
             stripShell.frame = CGRect(x: onLeftEdge ? area.minX : area.minX + offset, y: area.minY + clearance,
                                       width: shellWidth, height: max(0, area.height - clearance))
+            let upperShoulder = stripShell.notch?.shoulder ?? 0
+            let preferredY = area.maxY - upperShoulder - 96
             toolbar.frame = CGRect(x: onLeftEdge ? area.minX + shellWidth + Self.toolbarGap : area.minX,
-                                   y: max(stripShell.frame.minY, area.maxY - 96),
+                                   y: max(stripShell.frame.minY, min(preferredY, area.maxY - 96)),
                                    width: Self.toolbarThickness, height: 96)
             if stripShell.notch != nil {
-                let size = SideNotchHandle.size
-                notchHandle.frame = CGRect(x: onLeftEdge ? area.minX : area.maxX - size.width, y: area.minY,
-                                           width: size.width, height: size.height)
+                notchHandle.shellSize = stripShell.frame.size
+                let width = min(area.width, max(SideNotchHandle.size.width, notchHandle.requiredWidth))
+                let height = min(area.height, SideNotchHandle.size.height)
+                notchHandle.frame = CGRect(x: onLeftEdge ? area.minX : area.maxX - width, y: area.minY,
+                                           width: width, height: height)
             }
         } else {
             let shellHeight = Self.horizontalShellHeight(area.height)
@@ -587,8 +643,13 @@ final class HoverStripView: NSView, WindowMotionViewport {
         var controlsRegion = toolbar.frame
         controlsRegion = controlsRegion.insetBy(dx: -Self.toolbarGap, dy: 0)
         let overControls = hovered && (orientation.hasSideControls ? controlsRegion : bounds).contains(mouse)
-        let shellRect = convert(stripShell.bounds, from: stripShell)
-        setHovered(toolbar.isDragging || shellRect.contains(mouse) || overControls)
+        let shellHovered: Bool
+        if let notch = stripShell.notch {
+            shellHovered = notch.path(in: stripShell.bounds).contains(convert(mouse, to: stripShell))
+        } else {
+            shellHovered = convert(stripShell.bounds, from: stripShell).contains(mouse)
+        }
+        setHovered(toolbar.isDragging || shellHovered || overControls)
     }
 
     func setHovered(_ value: Bool) {
@@ -639,6 +700,9 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var dockSizeWindow: NSPanel?
     private let verticalSizeSettings = VerticalSizeSettings()
     private var verticalSizeWindow: NSPanel?
+    private let dashboardState = DashboardState()
+    private var dashboardWindow: NSWindow?
+    private var notchAutoHideEnabled = UserDefaults.standard.object(forKey: "sideNotchAutoHideEnabled") as? Bool ?? true
     private var verticalSizeAnchor: CGPoint?
     private var sizeItem: NSMenuItem?
     private var dockTimer: Timer?
@@ -679,6 +743,8 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return saved.isFinite ? min(1, max(0, saved)) : 0.5
     }()
     private var notchDrag: (pointerOffset: CGFloat, screen: NSScreen)?
+    private var notchVisibility = SideNotchVisibility()
+    private var statusMenuOpen = false
     private var currentNotch: SideNotchContour? {
         guard orientation == .sideNotch else { return nil }
         return SideNotchContour(edge: notchEdge, radius: verticalSizeSettings.preferences.notchRadius)
@@ -687,6 +753,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var windowControls = WindowControls(rawValue: UserDefaults.standard.integer(forKey: "windowControls")) ?? .hover
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.applicationIconImage = LabBrand.icon
         let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
         let window = makePanel(for: mirrorView, title: "Touch Bar Lab",
                                frame: fittedWindow(on: screen, displayFrame: NSScreen.main?.frame))
@@ -696,6 +763,9 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard let self else { return }
             self.contentRevision &+= 1
             self.resizeForTouchBarContent()
+        }
+        mirrorView.nativeContentChanged = { [weak self] in
+            self?.notchVisibility.contentChanged(at: ProcessInfo.processInfo.systemUptime)
         }
         windowMotion.shouldPause = { [weak self] in self?.mirrorView.isTouchActive == true }
 
@@ -713,8 +783,10 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel = window
         window.delegate = self
         installStatusMenu()
+        installApplicationMenu()
         applyLayout()
         window.orderFrontRegardless()
+        presentNotchEntrance()
         syncDockWindows()
         syncHoverTimer()
         observeDisplayPower()
@@ -723,16 +795,19 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             MainActor.assumeIsolated {
                 self?.refreshPermissionButton()
                 self?.refreshVisibleGlass()
+                self?.refreshDashboard()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         permissionTimer = timer
+        if CommandLine.arguments.contains("--settings") { showDashboard() }
     }
 
     private func makePanel(for strip: DFRMirrorView, title: String, frame: CGRect) -> LabPanel {
         let window = LabPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                               backing: .buffered, defer: false)
         window.title = title
+        window.miniwindowImage = LabBrand.icon
         window.isFloatingPanel = true
         window.becomesKeyOnlyIfNeeded = true
         window.hidesOnDeactivate = false
@@ -750,7 +825,6 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let content = HoverStripView(strip: strip, buttons: buttons)
         content.notch = currentNotch
         content.motionLayoutChanged = { [weak self] in self?.updateVerticalSizePreview() }
-        content.notchHandle.openSettings = { [weak self] in self?.showSizePanel() }
         content.notchHandle.dragBegan = { [weak self] y in self?.beginNotchDrag(at: y) }
         content.notchHandle.dragMoved = { [weak self] y in self?.moveNotchDrag(to: y) }
         content.notchHandle.dragEnded = { [weak self] in self?.endNotchDrag() }
@@ -764,6 +838,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func applyLayout() {
         guard let panel else { return }
+        notchVisibility.reset(at: ProcessInfo.processInfo.systemUptime)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -1061,6 +1136,10 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let center = verticalSizeAnchor ?? CGPoint(x: destination.midX, y: destination.midY)
             let frame = fittedWindow(on: screen.visibleFrame, displayFrame: screen.frame, centeredAt: center)
             let notchRadius = currentNotch?.radius
+            if orientation == .sideNotch, notchVisibility.isHidden || windowMotion.isNotchMorphing(panel) {
+                presentNotchVisibility(animated: animated && (!notchVisibility.isHidden || windowMotion.isNotchMorphing(panel)))
+                return
+            }
             if animated {
                 windowMotion.move(panel, to: frame, vertical: orientation.usesVerticalStrip, notchRadius: notchRadius)
             } else {
@@ -1238,7 +1317,9 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.updateNotchVisibility()
                 for window in self.stripPanels where window.isVisible {
+                    if self.orientation == .sideNotch && self.notchVisibility.isHidden { continue }
                     (window.contentView as? HoverStripView)?.refreshHover()
                 }
             }
@@ -1246,6 +1327,46 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         timer.tolerance = 0.005
         RunLoop.main.add(timer, forMode: .common)
         hoverTimer = timer
+    }
+
+    private func updateNotchVisibility() {
+        guard orientation == .sideNotch, notchAutoHideEnabled, let panel, panel.isVisible,
+              let screen = panel.screen ?? NSScreen.main else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let frame = fittedWindow(on: screen.visibleFrame, displayFrame: screen.frame)
+        let mouse = NSEvent.mouseLocation
+        let edgeX = notchEdge == .left ? screen.frame.minX : screen.frame.maxX
+        let nearEdge = screen.frame.contains(mouse) && abs(mouse.x - edgeX) <= 12 &&
+            mouse.y >= frame.minY - 20 && mouse.y <= frame.maxY + 20
+        let interacting = frame.contains(mouse) || mirrorView.isTouchActive || notchDrag != nil ||
+            verticalSizeWindow?.isVisible == true || dashboardWindow?.isVisible == true || statusMenuOpen
+        guard let action = notchVisibility.update(at: now, nearEdge: nearEdge, interacting: interacting) else { return }
+        if action == .hide {
+            (panel.contentView as? HoverStripView)?.notchHandle.refreshHover(at: nil)
+            (panel.contentView as? HoverStripView)?.setHovered(false)
+        } else {
+            mirrorView.requestInteractiveRefresh()
+        }
+        presentNotchVisibility()
+    }
+
+    private func presentNotchEntrance() {
+        guard orientation == .sideNotch else { return }
+        presentNotchVisibility(animated: false, concealed: true)
+        presentNotchVisibility()
+    }
+
+    private func presentNotchVisibility(animated: Bool = true, concealed: Bool? = nil) {
+        guard let panel, let screen = panel.screen ?? NSScreen.main, let notch = currentNotch else { return }
+        let frame = fittedWindow(on: screen.visibleFrame, displayFrame: screen.frame)
+        let geometry = SideNotchMorph(expanded: frame, edge: notchEdge, radius: notch.radius,
+                                      controlsClearance: HoverStripView.controlsClearance,
+                                      bottomClearance: SideNotchHandle.bottomClearance)
+        let hidden = concealed ?? notchVisibility.isHidden
+        windowMotion.morphNotch(panel, geometry: geometry, hidden: hidden,
+                               display: screen.frame, animated: animated)
+        // Keep capture and USB alive, but let the desktop receive clicks while tucked away.
+        panel.ignoresMouseEvents = hidden
     }
 
     private func beginNotchDrag(at pointerY: CGFloat) {
@@ -1345,6 +1466,10 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         let menu = NSMenu()
         menu.delegate = self
+        let settings = makeMenuItem("设置…", action: #selector(showDashboard))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
+        menu.addItem(.separator())
         visibilityItem = makeMenuItem("显示 Touch Bar", action: #selector(toggleVisibility))
         moveItem = makeMenuItem("移动窗口", action: #selector(toggleMoveMode))
         if let visibilityItem { menu.addItem(visibilityItem) }
@@ -1486,12 +1611,190 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return item
     }
 
+    private func installApplicationMenu() {
+        let bar = NSMenu()
+        let root = NSMenuItem()
+        let app = NSMenu(title: "Touch Bar Lab")
+        app.addItem(makeMenuItem("关于 Touch Bar Lab", action: #selector(showAbout)))
+        app.addItem(.separator())
+        let settings = makeMenuItem("设置…", action: #selector(showDashboard))
+        settings.keyEquivalent = ","
+        app.addItem(settings)
+        app.addItem(.separator())
+        let quit = makeMenuItem("退出 Touch Bar Lab", action: #selector(closePanel))
+        quit.keyEquivalent = "q"
+        app.addItem(quit)
+        root.submenu = app
+        bar.addItem(root)
+        let windowRoot = NSMenuItem(title: "窗口", action: nil, keyEquivalent: "")
+        let windows = NSMenu(title: "窗口")
+        let close = makeMenuItem("关闭设置窗口", action: #selector(closeDashboard))
+        close.keyEquivalent = "w"
+        windows.addItem(close)
+        windowRoot.submenu = windows
+        bar.addItem(windowRoot)
+        NSApp.mainMenu = bar
+    }
+
+    @objc private func showAbout() {
+        UserDefaults.standard.set(DashboardSection.about.rawValue, forKey: "dashboardSection")
+        showDashboard()
+    }
+
+    @objc private func closeDashboard() { dashboardWindow?.performClose(nil) }
+
+    @objc private func showDashboard() {
+        if panel?.isVisible == true { showPanel() }
+        if dashboardWindow == nil {
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1020, height: 740),
+                                  styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            let name = UserDefaults.standard.string(forKey: "dashboardSection") ?? DashboardSection.overview.rawValue
+            let section = DashboardSection(rawValue: name) ?? .overview
+            window.title = "\(section.title) · Touch Bar Lab 设置"
+            window.miniwindowImage = LabBrand.icon
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.appearance = nil
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.contentMinSize = CGSize(width: 850, height: 620)
+            window.standardWindowButton(.zoomButton)?.isEnabled = false
+            window.isReleasedWhenClosed = false
+            window.setFrameAutosaveName("TouchBarLabSettings")
+            window.contentView = NSHostingView(rootView: SettingsDashboard(state: dashboardState) { [weak self] in
+                self?.performDashboard($0)
+            })
+            window.center()
+            dashboardWindow = window
+        }
+        dashboardWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refreshDashboard(scanPorts: true)
+
+    }
+
+    private func refreshDashboard(scanPorts: Bool = false) {
+        guard dashboardWindow?.isVisible == true, let panel,
+              let screen = panel.screen ?? NSScreen.main else { return }
+        var value = dashboardState.value
+        value.layout = orientation
+        value.background = orientation.preferredBackground
+        value.material = currentButtonMaterial
+        value.controls = windowControls
+        value.edge = notchEdge
+        value.position = Double(notchVerticalPosition)
+        value.enabled = panel.isVisible
+        value.autoHidden = orientation == .sideNotch && notchVisibility.isHidden
+        value.autoHide = notchAutoHideEnabled
+        value.overflow = dockOverflowLayout
+        value.vertical = verticalSizeSettings.preferences
+        value.dock = dockSizeSettings.preferences
+        value.permissionGranted = !mirrorView.supportsVirtualTouchInput || CGPreflightPostEventAccess()
+        switch connection {
+        case .streaming: value.connection = "原生画面已连接"
+        case .connecting: value.connection = "正在连接原生 Touch Bar…"
+        case .idle: value.connection = "Touch Bar 已暂停"
+        case .unavailable: value.connection = "原生画面暂不可用，请重新连接"
+        }
+        value.castActive = usbCast.isActive
+        value.castStatus = usbCast.status ?? "未开始投送"
+        if scanPorts { value.ports = PassportUSBCast.ports() }
+        value.screen = screen.frame
+        value.screenName = screen.localizedName
+        let dock = dockTracker.footprint()
+        value.dockFrame = dock?.screen == screen ? dock?.bounds ?? .zero : .zero
+        let windows = orientation.usesDock ? stripPanels.filter { $0.isVisible } : [panel]
+        value.windows = windows.map { window in
+            let surface = window.contentView as? HoverStripView
+            let backing = window.frame
+            var frame = surface?.motionContentRect?.offsetBy(dx: backing.minX, dy: backing.minY) ?? backing
+            if orientation == .sideNotch {
+                frame = fittedWindow(on: screen.visibleFrame, displayFrame: screen.frame)
+            }
+            if orientation.hasSideControls {
+                let clearance = orientation == .sideNotch ? SideNotchHandle.bottomClearance : 0
+                return CGRect(x: frame.minX + (orientation == .sideNotch && notchEdge == .left ? 0 : HoverStripView.controlsClearance),
+                              y: frame.minY + clearance, width: HoverStripView.sideShellWidth(frame.width),
+                              height: max(0, frame.height - clearance))
+            }
+            return CGRect(x: frame.minX, y: frame.minY, width: frame.width,
+                          height: HoverStripView.horizontalShellHeight(frame.height))
+        }
+        dashboardState.update(value)
+    }
+
+    private func performDashboard(_ action: DashboardAction) {
+        // Reuse the same setters and preferences as the existing menu and size panels.
+        func tagged(_ tag: Int) -> NSMenuItem { let item = NSMenuItem(); item.tag = tag; return item }
+        var scanPorts = false
+        switch action {
+        case .layout(let next): selectLayout(next)
+        case .background(let next): changeBackground(tagged(next.rawValue))
+        case .material(let next): changeButtonMaterial(tagged(next == .liquidGlass ? 1 : 0))
+        case .controls(let next): setControls(next)
+        case .edge(let next): changeNotchEdge(tagged(next.rawValue))
+        case .position(let next):
+            guard next.isFinite else { return }
+            showPanel()
+            notchVerticalPosition = min(1, max(0, next))
+            UserDefaults.standard.set(Double(notchVerticalPosition), forKey: "sideNotchVerticalPosition")
+            resizeForTouchBarContent()
+        case .visible(let enabled): if enabled { showPanel() } else { hidePanel() }
+        case .autoHide(let enabled):
+            notchAutoHideEnabled = enabled
+            UserDefaults.standard.set(enabled, forKey: "sideNotchAutoHideEnabled")
+            if !enabled, orientation == .sideNotch { showPanel() }
+        case .overflow(let enabled):
+            if dockOverflowLayout != enabled { toggleDockOverflowLayout(NSMenuItem()) }
+        case .vertical(let next):
+            showPanel()
+            verticalSizeSettings.setPreferences(next)
+            expanded = false
+            applyButtonMaterial()
+            resizeForTouchBarContent(animated: orientation == .sideNotch)
+        case .dock(let next):
+            showPanel()
+            dockSizeSettings.setPreferences(next)
+            let spacing = dockSizeSettings.preferences.buttonSpacing
+            mirrorView.dockButtonSpacing = spacing
+            rightMirror.dockButtonSpacing = spacing
+            positionDockWindows()
+        case .previewMotion:
+            showPanel()
+            presentNotchEntrance()
+        case .toggleSize: showPanel(); toggleSize()
+        case .reconnect:
+            showPanel()
+            retriesRemaining = 1
+            connect()
+        case .permission:
+            if !CGRequestPostEventAccess(),
+               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        case .refreshPorts: scanPorts = true
+        case .cast(let path):
+            let item = NSMenuItem()
+            item.representedObject = path
+            startCast(item)
+        case .stopCast: stopCast()
+        case .section(let title):
+            dashboardWindow?.title = "\(title) · Touch Bar Lab 设置"
+            scanPorts = title == DashboardSection.devices.title
+        }
+        refreshDashboard(scanPorts: scanPorts)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { statusMenuOpen = true }
+    func menuDidClose(_ menu: NSMenu) { statusMenuOpen = false }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === castMenu {
             updateCastMenu()
             return
         }
-        visibilityItem?.title = panel?.isVisible == true ? "隐藏 Touch Bar" : "显示 Touch Bar"
+        let shown = panel?.isVisible == true && !(orientation == .sideNotch && notchVisibility.isHidden)
+        visibilityItem?.title = shown ? "隐藏 Touch Bar" : "显示 Touch Bar"
         moveItem?.title = orientation.isEdgeAttached ? "切换为浮动窗口" : "移动窗口"
         moveItem?.toolTip = orientation.usesDock ? "解除 Dock 跟随"
             : orientation == .sideNotch ? "切换为可拖动的竖向窗口"
@@ -1574,7 +1877,9 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func stopCast() { usbCast.stop() }
 
     @objc private func toggleVisibility() {
-        if panel?.isVisible == true { hidePanel() } else { showPanel() }
+        if orientation == .sideNotch && notchVisibility.isHidden { showPanel() }
+        else if panel?.isVisible == true { hidePanel() }
+        else { showPanel() }
     }
 
     @objc private func toggleMoveMode() {
@@ -1636,6 +1941,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         statusButton.imagePosition = next.usesVerticalStrip ? .imageOnly : .noImage
         updateStatusIcon()
         showPanel()
+        presentNotchEntrance()
         syncDockWindows()
         syncHoverTimer()
     }
@@ -1686,10 +1992,16 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         showPanel()
+        showDashboard()
         return false
     }
 
     private func showPanel() {
+        if orientation == .sideNotch {
+            let wasHidden = notchVisibility.isHidden
+            notchVisibility.reset(at: ProcessInfo.processInfo.systemUptime)
+            if wasHidden { presentNotchVisibility() }
+        }
         if let panel, !panel.isVisible {
             panel.orderFrontRegardless()
             syncDockWindows()
@@ -1770,6 +2082,10 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func displayPowerChanged(asleep: Bool) {
         screenIsAsleep = asleep
+        if !asleep, orientation == .sideNotch {
+            notchVisibility.reset(at: ProcessInfo.processInfo.systemUptime)
+            presentNotchVisibility(animated: false)
+        }
         syncDockWindows()
         syncHoverTimer()
         if asleep {
@@ -1843,9 +2159,12 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 }
 
 MainActor.assumeIsolated {
+    // Opt in before NSApplication initialization so minimized narrow panels use
+    // the brand icon instead of an unreadable sliver of their window contents.
+    UserDefaults.standard.register(defaults: ["AppleDockIconEnabled": true])
     let application = NSApplication.shared
     let delegate = LabDelegate()
-    application.setActivationPolicy(.accessory)
+    application.setActivationPolicy(.regular)
     application.delegate = delegate
     withExtendedLifetime(delegate) { application.run() }
 }

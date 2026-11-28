@@ -6,6 +6,8 @@ struct WindowSpring {
         static let regular = Self(rate: 32)
         static let vertical = Self(rate: 44)
         static let notch = Self(rate: 22, damping: 0.65)
+        static let islandOpen = Self(rate: 20, damping: 0.74)
+        static let islandClose = Self(rate: 25, damping: 0.9)
 
         let decayRate: Double
         let frequency: Double
@@ -96,6 +98,11 @@ protocol WindowMotionViewport: AnyObject {
     var motionContentRect: CGRect? { get }
     var motionNotchRadius: Double? { get }
     func presentMotionContent(in rect: CGRect?, notchRadius: Double?)
+    func prepareNotchMorph(_ morph: SideNotchMorph?)
+}
+
+extension WindowMotionViewport {
+    func prepareNotchMorph(_ morph: SideNotchMorph?) {}
 }
 
 @MainActor
@@ -132,6 +139,8 @@ final class WindowMotion: NSObject {
         var timing: WindowSpring.Timing
         var measurement: ResizeMeasurement?
         var viewport: CGRect?
+        var fixedViewport: Bool = false
+        var morph: SideNotchMorph?
     }
 
     var shouldPause: () -> Bool = { false }
@@ -157,8 +166,10 @@ final class WindowMotion: NSObject {
 
     func snap(_ window: NSWindow, to frame: CGRect, notchRadius: Double? = nil) {
         let transition = transitions.removeValue(forKey: ObjectIdentifier(window))
+        (window.contentView as? WindowMotionViewport)?.prepareNotchMorph(nil)
         apply(frame, opacity: 1, to: window)
-        if transition?.viewport != nil || notchRadius != nil {
+        if transition?.viewport != nil || notchRadius != nil ||
+            (window.contentView as? WindowMotionViewport)?.motionContentRect != nil {
             (window.contentView as? WindowMotionViewport)?.presentMotionContent(in: nil, notchRadius: notchRadius)
         }
         if alignedRow?.leader === window { alignVisibleFollower() }
@@ -166,6 +177,7 @@ final class WindowMotion: NSObject {
     }
 
     func move(_ window: NSWindow, to requestedFrame: CGRect, vertical: Bool = false, notchRadius: Double? = nil) {
+        (window.contentView as? WindowMotionViewport)?.prepareNotchMorph(nil)
         let key = ObjectIdentifier(window)
         let frame = pixelAligned(requestedFrame, for: window)
         if window.ignoresMouseEvents { window.ignoresMouseEvents = false }
@@ -177,6 +189,49 @@ final class WindowMotion: NSObject {
         if transitions[key] == nil, frame == window.frame, window.alphaValue == 1,
            notchRadius == nil || shownRadius == notchRadius { return }
         retarget(window, to: frame, hiding: false, vertical: vertical, notchRadius: notchRadius)
+    }
+
+    /// Slide the full-size native strip inside a stationary, clipped window.
+    /// No offscreen window placement, adjacent-monitor spill, or button rescaling.
+    func slide(_ window: NSWindow, inside viewport: CGRect, to frame: CGRect,
+               notchRadius: Double, animated: Bool = true) {
+        guard let surface = window.contentView as? WindowMotionViewport else { return }
+        if !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            transitions.removeValue(forKey: ObjectIdentifier(window))
+            apply(viewport, opacity: 1, to: window)
+            surface.presentMotionContent(in: frame.offsetBy(dx: -viewport.minX, dy: -viewport.minY),
+                                         notchRadius: notchRadius)
+            if transitions.isEmpty { stop() }
+        } else {
+            retarget(window, to: frame, hiding: false, vertical: true,
+                     notchRadius: notchRadius, fixedViewport: viewport)
+        }
+    }
+
+    func isNotchMorphing(_ window: NSWindow) -> Bool {
+        transitions[ObjectIdentifier(window)]?.morph != nil
+    }
+
+    func morphNotch(_ window: NSWindow, geometry: SideNotchMorph, hidden: Bool,
+                    display: CGRect, animated: Bool = true) {
+        guard let surface = window.contentView as? WindowMotionViewport else { return }
+        let target = hidden ? geometry.collapsed : geometry.expanded
+        let radius = hidden ? geometry.collapsedRadius : geometry.radius
+        // Reserve the rebound once; clip at the physical display edge.
+        let viewport = pixelAligned(geometry.expanded.insetBy(dx: -16, dy: -geometry.expanded.height * 0.08)
+            .intersection(display), for: window)
+        if !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            transitions.removeValue(forKey: ObjectIdentifier(window))
+            apply(viewport, opacity: 1, to: window)
+            surface.prepareNotchMorph(geometry.offsetBy(dx: -viewport.minX, dy: -viewport.minY))
+            surface.presentMotionContent(in: target.offsetBy(dx: -viewport.minX, dy: -viewport.minY),
+                                         notchRadius: radius)
+            if transitions.isEmpty { stop() }
+        } else {
+            retarget(window, to: target, hiding: false, vertical: true, notchRadius: radius,
+                     fixedViewport: viewport, morph: geometry,
+                     timing: hidden ? .islandClose : .islandOpen)
+        }
     }
 
     func show(_ window: NSWindow, at frame: CGRect) {
@@ -208,6 +263,7 @@ final class WindowMotion: NSObject {
         stop()
         clearRowAlignment()
         for transition in transitions.values {
+            (transition.window.contentView as? WindowMotionViewport)?.prepareNotchMorph(nil)
             if transition.hiding { finishHiding(transition.window) }
             else {
                 if transition.viewport != nil {
@@ -223,15 +279,16 @@ final class WindowMotion: NSObject {
     }
 
     private func retarget(_ window: NSWindow, to frame: CGRect, hiding: Bool, vertical: Bool = false,
-                          notchRadius: Double? = nil) {
+                          notchRadius: Double? = nil, fixedViewport: CGRect? = nil,
+                          morph: SideNotchMorph? = nil, timing requestedTiming: WindowSpring.Timing? = nil) {
         let key = ObjectIdentifier(window)
         let prior = transitions[key]
         if prior?.target == frame && prior?.hiding == hiding && prior?.notchRadius == notchRadius { return }
-        let shown = prior?.spring.frame ?? window.frame
         let surface = window.contentView as? WindowMotionViewport
+        let shown = prior?.spring.frame ?? surface?.motionContentRect?.offsetBy(dx: window.frame.minX, dy: window.frame.minY) ?? window.frame
         let spring = prior?.spring ?? WindowSpring(frame: shown, opacity: Double(window.alphaValue),
                                                    radius: surface?.motionNotchRadius ?? 0)
-        let timing: WindowSpring.Timing = notchRadius != nil ? .notch : vertical ? .vertical : .regular
+        let timing: WindowSpring.Timing = requestedTiming ?? (notchRadius != nil ? .notch : vertical ? .vertical : .regular)
         var measurement = prior?.measurement
         if logPerformance, vertical, abs(frame.height - shown.height) > 1 {
             let direction = frame.height > shown.height ? "grow" : "shrink"
@@ -242,14 +299,17 @@ final class WindowMotion: NSObject {
             // Keep the WindowServer backing store at one size during the spring.
             // Only the strip inside it moves until the destination is reached.
             let envelope = spring.reboundBounds(toward: frame, timing: timing)
-            let canvas = pixelAligned(window.frame.union(envelope), for: window)
+            let canvas = pixelAligned(fixedViewport ?? window.frame.union(envelope), for: window)
             viewport = canvas
             apply(canvas, opacity: spring.opacity, to: window)
-            surface.presentMotionContent(in: shown.offsetBy(dx: -canvas.minX, dy: -canvas.minY), notchRadius: nil)
+            surface.prepareNotchMorph(morph?.offsetBy(dx: -canvas.minX, dy: -canvas.minY))
+            surface.presentMotionContent(in: pixelAligned(shown.offsetBy(dx: -canvas.minX, dy: -canvas.minY), for: window),
+                                         notchRadius: nil)
         }
         transitions[key] = Transition(window: window, spring: spring, target: frame, notchRadius: notchRadius,
                                       hiding: hiding, timing: timing,
-                                      measurement: measurement, viewport: viewport)
+                                      measurement: measurement, viewport: viewport, fixedViewport: fixedViewport != nil,
+                                      morph: morph)
         if stopClock == nil { start(on: window.screen ?? NSScreen.main) }
     }
 
@@ -308,7 +368,7 @@ final class WindowMotion: NSObject {
                 let local = pixelAligned(frame.offsetBy(dx: -viewport.minX, dy: -viewport.minY), for: window)
                 let radius = transition.notchRadius.map { finished ? $0 : transition.spring.radius }
                 changed = surface.motionContentRect != local || (radius != nil && surface.motionNotchRadius != radius)
-                if finished {
+                if finished && !transition.fixedViewport {
                     apply(transition.target, opacity: opacity, to: window)
                     surface.presentMotionContent(in: nil, notchRadius: radius)
                 } else if changed {

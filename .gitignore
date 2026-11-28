@@ -4,3 +4,6 @@
 *.zip
 .signing-identity
 .signing-requirement
+
+dist/
+*.dmg

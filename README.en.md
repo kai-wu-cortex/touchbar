@@ -34,7 +34,11 @@ AI-generated feature illustration, not a screenshot. Actual controls depend on m
 - **Notch motion:** G3-continuous contour design, spring rebound and a bottom curved drag handle. Reduce Motion applies layout changes immediately.
 - **USB touch feedback:** compatible firmware forwards taps and drags to the Mac controls.
 
-This README documents source already published on `main`. Local development additions such as the standalone settings dashboard, About page and notch auto-hide are not represented as shipped remote features.
+### Native settings and auto-hide
+
+Open Settings from the menu bar or with `⌘,` to manage layout, sizing, material, notch interaction and USB casting in a native SwiftUI dashboard. The window follows the system appearance. About includes author contacts, other apps and voluntary support.
+
+The edge notch collapses after 10 seconds without content changes or interaction. Hover near its screen edge for 0.5 seconds to reveal it. Capsule-to-notch morphing supports rebound and smooth reversal while respecting Reduce Motion.
 
 ## Requirements and limitations
 
@@ -52,7 +56,11 @@ Private APIs can change after a macOS update. This independent project does not 
 
 ## Get started
 
-Build from source. This README does not advertise an unverified prebuilt download.
+**[Download the Apple Silicon preview DMG](https://github.com/kai-wu-cortex/touchbar/releases/tag/v1.1.0-beta.1)** · [SHA-256 checksums](https://github.com/kai-wu-cortex/touchbar/releases/download/v1.1.0-beta.1/SHA256SUMS.txt)
+
+Drag the app to Applications. This preview is **Apple Development signed and NOT notarized**. macOS may block first launch. Verify the source and checksum, then use the app-specific Open Anyway flow offered in Privacy & Security; do not disable system-wide protection. See [Apple's guidance](https://support.apple.com/102445). This package is arm64 only; Intel Macs are not validated.
+
+Alternatively, build from source:
 
 ```sh
 git clone https://github.com/kai-wu-cortex/touchbar.git

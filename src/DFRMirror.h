@@ -57,6 +57,7 @@ typedef NS_ENUM(NSInteger, DFRWideTouchPhase) {
 @property (nonatomic, readonly) CGFloat verticalWidthMultiplier;
 @property (nonatomic, readonly) NSUInteger dockButtonGapCount;
 @property (nonatomic, copy, nullable) void (^compactLayoutChanged)(void);
+@property (nonatomic, copy, nullable) void (^nativeContentChanged)(void);
 - (void)startWithUpdate:(void (^)(NSString *message, BOOL hasFrame))update;
 - (void)requestInteractiveRefresh;
 - (void)stop;

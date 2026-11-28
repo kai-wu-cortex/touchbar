@@ -16,7 +16,8 @@
 - Liquid Glass requires macOS 26 or later. Deployment target is not a tested OS list.
 - Desktop 60 fps and USB 30 fps are targets, not universal measured guarantees.
 - No open-source license is currently provided.
-- README feature claims refer to committed main, not unpublished local development.
+- The arm64 preview DMG is Apple Development signed and not notarized.
+- Native settings, About and notch auto-hide are included in the preview source.
 
 ## Other products by the author
 - [AirSIM](https://github.com/kai-wu-cortex/AirSIM): Android SIM, iPhone / Apple Watch communication workflows.

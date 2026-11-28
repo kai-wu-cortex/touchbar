@@ -53,5 +53,43 @@ struct SideNotchTests {
         let twice = SideNotchContour.quarterTurn(at: 2 * t)
         precondition(twice.point.x / near.point.x > 15.8) // Fourth-order approach to the edge.
         precondition(near.tangent.dx / near.tangent.dy < 0.00001)
+
+        // Concentric handle geometry: shares the lower notch corner center and stays outside the contour.
+        let shellSize = CGSize(width: 58, height: 400)
+        let clearance: CGFloat = 20
+        let handleBounds = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let defaultContour = SideNotchContour(edge: .right)
+        let defaultHandle = defaultContour.handleGeometry(shellSize: shellSize, bottomClearance: clearance)
+        let (_, defaultReach, defaultRise) = defaultContour.cornerDimensions(in: shellSize)
+        precondition(defaultHandle.turnLeftInset == defaultReach)
+        precondition(defaultHandle.leftInset == defaultReach)
+        precondition(defaultHandle.bottomY == clearance)
+        precondition(abs((defaultHandle.topY - clearance) - (defaultRise - 6.5)) < 0.001)
+        let defaultPath = defaultHandle.path(in: handleBounds, edge: .right)
+        let leftPath = defaultHandle.path(in: handleBounds, edge: .left)
+        precondition(abs(defaultPath.boundingBoxOfPath.maxX - (handleBounds.maxX - 6.5)) < 0.001)
+        precondition(abs(leftPath.boundingBoxOfPath.minX - (handleBounds.minX + 6.5)) < 0.001)
+        precondition(abs(defaultPath.boundingBoxOfPath.width - leftPath.boundingBoxOfPath.width) < 0.001)
+        precondition(abs(defaultPath.boundingBoxOfPath.height - leftPath.boundingBoxOfPath.height) < 0.001)
+        let rightTrigger = defaultHandle.triggerRect(in: handleBounds, edge: .right)
+        let leftTrigger = defaultHandle.triggerRect(in: handleBounds, edge: .left)
+        precondition(abs(rightTrigger.maxX - handleBounds.maxX) < 0.001)
+        precondition(abs(leftTrigger.minX - handleBounds.minX) < 0.001)
+        precondition(rightTrigger.contains(CGPoint(x: handleBounds.maxX - 10, y: clearance + 6)))
+        precondition(!rightTrigger.contains(CGPoint(x: handleBounds.maxX - 10, y: clearance + defaultContour.shoulder + 8)))
+
+        let shellRect = CGRect(x: handleBounds.maxX - shellSize.width, y: clearance,
+                               width: shellSize.width, height: shellSize.height)
+        for radius in [0.0, 4.0, 8.0, 12.0, 18.0, 28.0, 40.0] {
+            let contour = SideNotchContour(edge: .right, radius: radius)
+            let notchPath = contour.path(in: shellRect)
+            let g = contour.handleGeometry(shellSize: shellSize, bottomClearance: clearance)
+            precondition(g.topY <= g.flatNotchBottomY - 6.5 + 0.001)
+            let handleSample = CGPoint(x: handleBounds.maxX - (g.rightInset + g.horizontalRadius * 0.15625),
+                                       y: g.bottomY + g.verticalRadius * 0.84375)
+            precondition(!notchPath.contains(handleSample))
+            precondition(!notchPath.contains(CGPoint(x: handleBounds.maxX - g.leftInset, y: g.topY)))
+            precondition(!notchPath.contains(CGPoint(x: handleBounds.maxX - g.rightInset, y: g.bottomY)))
+        }
     }
 }

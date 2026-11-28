@@ -46,7 +46,11 @@
 - **侧边交互**：G3 连续曲线设计、弹簧回弹、底部圆弧拖动把手。减少动态效果时直接应用布局。
 - **USB 触控回传**：配套固件支持在外接屏幕点按与拖动，映射到 Mac 的原生控件。
 
-本 README 描述本仓库 `main` 已发布的源码能力。开发中的独立设置 Dashboard、关于页面和刘海自动隐藏等本地修改，不作为当前远程版本的已发布承诺。
+### 原生设置与自动隐藏
+
+通过菜单栏“设置…”或 `⌘,` 打开原生 SwiftUI 设置面板，集中调整布局、尺寸、材质、刘海和 USB 投送。窗口外观跟随系统；“关于本软件”提供作者联系入口、其他作品和自愿打赏。
+
+侧边刘海在内容连续 10 秒不变且无人操作时收起；鼠标靠近边缘停留 0.5 秒后展开。展开和收起采用胶囊到刘海的轮廓形变，支持回弹及快速反向，并遵循系统“减少动态效果”。
 
 ## 兼容性与限制
 
@@ -64,7 +68,11 @@
 
 ## 快速开始
 
-当前建议从源码构建；本 README 不提供未经验证的预编译下载包。
+**[下载 Apple Silicon 预览版 DMG](https://github.com/kai-wu-cortex/touchbar/releases/tag/v1.1.0-beta.1)** · [SHA-256 校验文件](https://github.com/kai-wu-cortex/touchbar/releases/download/v1.1.0-beta.1/SHA256SUMS.txt)
+
+DMG 内将应用拖到 Applications 后打开。此包使用 **Apple Development 签名，未经 Apple 公证**，首次运行可能被 macOS 阻止。确认来源及校验值后，按照系统“隐私与安全性”中针对该应用提供的“仍要打开”流程操作；不要关闭全局安全保护。详见 [Apple 官方说明](https://support.apple.com/102445)。此预览包仅提供 arm64，未验证 Intel Mac。
+
+也可以从源码构建：
 
 ```sh
 git clone https://github.com/kai-wu-cortex/touchbar.git

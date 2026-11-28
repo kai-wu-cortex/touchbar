@@ -12,19 +12,7 @@ geometry calculations; they do not establish sustained device frame rates.
 
 
 ```sh
-mkdir -p .build
-cc -std=c11 -Wall -Wextra -Werror -Iprotocol \
-  tests/test_touchbar_cast.c protocol/touchbar_cast.c -o .build/test_touchbar_cast
-.build/test_touchbar_cast
-cc -std=c11 -Wall -Wextra -Werror -Isrc \
-  tests/test_compact_strip.c src/CompactStrip.c -o .build/test_compact_strip
-.build/test_compact_strip
-xcrun swiftc src/DockLayout.swift tests/test_dock_layout.swift -o .build/test_dock_layout
-.build/test_dock_layout
-xcrun swiftc src/WindowMotion.swift tests/test_window_motion.swift -o .build/test_window_motion
-.build/test_window_motion
-xcrun swiftc src/SideNotchGeometry.swift tests/test_side_notch.swift -o .build/test_side_notch
-.build/test_side_notch
+./script/test.sh
 ```
 
 ## Manual validation
@@ -43,3 +31,14 @@ DFR compatibility or guaranteed frame rates.
 The video cover is an AI-generated illustration, not a screenshot. Product logos
 are project-provided assets: AirSIM's Icon Composer export and RemotePilot's
 application icon. Public contact URLs are author-supplied.
+
+## Preview DMG
+
+Commit all app, resource and script inputs, then run `./script/package_dmg.sh`.
+The script builds a separate bundle under ignored `dist/app`, validates its
+signature, creates a compressed DMG with an Applications link and install notes,
+and writes `dist/SHA256SUMS.txt`. It refuses to overwrite an existing image.
+The bundle records its Git source revision. The current signing path uses Apple
+Development, not Developer ID, and does not perform or imply notarization.
+Public packages must state that limitation. Keep the running development app's
+signing identity and path unchanged.
