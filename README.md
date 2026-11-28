@@ -1,66 +1,155 @@
-# Touch Bar Lab
+<p align="center">
+  <img src="docs/assets/touchbar-icon.png" width="112" alt="Touch Bar Lab 软件图标" />
+</p>
 
-在 Mac 屏幕上显示和操作系统 Touch Bar。菜单栏可切换横向、竖向、FoloToy 屏幕和 Dock 两侧布局。横向、竖向和 Dock 布局可在「背景」菜单选择液态玻璃、纯黑或全透明（去黑框）。横向和竖向各自保存背景设置。
+# Touch Bar Lab — 把原生 Touch Bar 搬到 Mac 屏幕
 
-横向、竖向及 Dock 两侧会自动收起长段空白，减少浮窗占用空间并维持按键的位置映射。正在按压或拖动时，布局暂时固定。FoloToy 屏幕布局保留原始画面的排列。
+<p align="center">
+  <strong>没有实体 Touch Bar，也能把系统按键放在顺手的位置。</strong><br />
+  Native macOS Touch Bar on your desktop — floating, vertical, edge notch and Dock layouts.
+</p>
 
-竖向布局会从上到下排放原生按钮，让图标和文字保持正向。较长的连续控件沿竖栏显示，保留完整行程。
+<p align="center">
+  <a href="README.en.md">English</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#布局与功能">功能</a> ·
+  <a href="#常见问题">FAQ</a> ·
+  <a href="#我的其他作品">其他作品</a> ·
+  <a href="https://github.com/kai-wu-cortex/touchbar/issues">反馈问题</a>
+</p>
 
-「布局 → 侧边刘海」把竖向 Touch Bar 贴到屏幕边缘，上下以曲线收口。默认贴右侧，可在「刘海位置」切换到左侧。「大小调节」中的「刘海圆角」为 0–40 pt，0 pt 为直角，拖动时同步更新实窗和预览。背景可以单独选择纯黑、液态玻璃或全透明。
+**Touch Bar Lab 是一款 macOS 桌面 Touch Bar 工具**，将系统生成的 Touch Bar 画面显示为可操作的屏幕浮窗。它面向没有物理 Touch Bar、但系统仍提供相关服务的 Mac，支持横向、竖向、Dock 两侧和侧边刘海布局，也支持向兼容的 USB 触摸屏投送。
 
-侧边刘海的曲线按 G3 连续设计，以亚像素误差的分段曲线绘制。圆角、窗口伸缩和设置预览共享同一个弹簧进度，稍微越过目标后回弹。连续调整时会保留当前运动速度。系统启用「减少动态效果」时直接应用新尺寸。
+原生按钮、滑条、应用上下文和表情由 macOS 提供；Touch Bar Lab 负责显示、排版与输入映射。它不是重新绘制的一套自定义快捷键，也不模拟 Touch ID。**系统 DFR 私有接口是否可用取决于 macOS 版本与机型，不能保证所有 Mac 都能运行。**
 
-把鼠标移到刘海底部圆角的弧形把手，点出现的齿轮可打开大小调节。按住圆弧上下拖动时会保持贴边，松开后记住位置。
+<details>
+<summary>查看视频笔记封面：Dock 与两侧 Touch Bar</summary>
+<p align="center"><img src="docs/assets/touchbar-video-cover.png" width="480" alt="Touch Bar Lab 视频封面：把 Touch Bar 搬上 Mac 主屏，Dock 两侧显示原生按键" /></p>
+封面为 AI 生成的功能示意图，不是实机截图；实际按钮由系统和当前应用决定。
+</details>
 
-Dock 两侧会按可用宽度摆放整组按键。跨越中间或放不下的内容会完整显示在 Dock 上方。Dock 占用较多空间时，整条 Touch Bar 会合并到上方的单个浮窗。
+## 布局与功能
 
-「布局 → 左交互 · 右快捷」把原来的中段放到 Dock 左侧，快捷键优先放在右侧。左侧偏短时，系统按内容占宽将部分完整快捷键调到左侧。两窗同高，各自按内容收紧。内容超宽时可左右滚动，或按住 Option 拖动。打开系统表情选择器时，左侧镜像 macOS 的原生表情和分类，右侧显示原生关闭键。单窗时也按交互区、快捷区的顺序排列。
+| 布局 | 使用体验 |
+| --- | --- |
+| 横向悬浮 | 经典长条，按桌面空间自由摆放 |
+| 竖向悬浮 | 按钮纵向排列，图标与文字保持正向 |
+| Dock 两侧 | 跟随 Dock 可用空间调整，两侧窗口保持同高 |
+| 左交互 · 右快捷 | 应用内容优先放左侧，快捷操作优先放右侧，按内容占宽调配完整按键 |
+| 侧边刘海 | 贴左边或右边，调整圆角与上下位置，以弹簧动画伸缩 |
+| FoloToy 屏幕 | 对应外接小屏的布局与 USB 投送入口 |
 
-可在菜单栏关闭「Dock 中段上移与合并」，切回两窗布局。Dock 太宽时，两个窗口会一起上移。这个开关默认开启，设置会自动保存。
+- **保留系统内容**：亮度、音量、媒体控制、滑条，以及系统或应用提供的其他 Touch Bar 内容。
+- **减少空白**：收紧长段空白，不只把短的一侧拉宽；操作期间固定布局，减少按键跳动。
+- **完整显示**：Dock 中段内容可上移并合并；Dock 在屏幕左右侧时改为底部连续单窗。中段上移可以关闭。
+- **外观可调**：纯黑、全透明与系统 Liquid Glass 背景；支持按钮材质、宽度、间距、图标大小等调整。
+- **侧边交互**：G3 连续曲线设计、弹簧回弹、底部圆弧拖动把手。减少动态效果时直接应用布局。
+- **USB 触控回传**：配套固件支持在外接屏幕点按与拖动，映射到 Mac 的原生控件。
 
-系统 Dock 放在屏幕左侧或右侧时，「Dock 两侧」模式会自动改用底部连续单窗，并避开侧边 Dock。
+本 README 描述本仓库 `main` 已发布的源码能力。开发中的独立设置 Dashboard、关于页面和刘海自动隐藏等本地修改，不作为当前远程版本的已发布承诺。
 
-Dock 布局的移动、缩放及窗口淡入淡出随显示刷新推进，目标为 60 fps。系统启用「减少动态效果」时直接切换布局。
+## 兼容性与限制
 
-Touch Bar Lab 依赖 macOS 的 DFR 接口获取系统画面，接口可用性随系统版本和机型而异。系统液态玻璃需要 macOS 26 或更新版本。首次使用点击功能时，可按应用中的「启用点击」进入系统授权流程。
+| 项目 | 要求或说明 |
+| --- | --- |
+| 平台 | macOS；编译部署目标为 macOS 13.0，实际运行还依赖系统 DFR 服务 |
+| 构建工具 | Xcode，包含 macOS 26 或更新 SDK；不是仅安装 Command Line Tools |
+| Liquid Glass | macOS 26 或更新版本；旧系统使用可用的标准外观 |
+| 签名 | 构建脚本使用钥匙串中的 Apple Development 身份 |
+| 输入授权 | 首次操作按应用中的“启用点击”完成系统授权；入口名称随系统版本变化 |
+| 硬件 | 不要求实体 Touch Bar；外接设备投送是可选功能 |
+| 性能 | 桌面动画目标 60 fps；兼容 USB 流水投送目标 30 fps。不是跨设备的实测保证 |
 
-## 构建
+此项目使用 macOS 的 DFR 私有接口。系统升级可能改变接口、内容或输入行为。本仓库不声称获得 Apple 官方支持或 Mac App Store 审核；系统服务失败时，镜像可能为空，尤其是原生表情面板。公开源码不等于所有机型均已验证。
 
-使用带 macOS 26 或更新 SDK 的 Xcode，并在钥匙串中准备 Apple Development 签名。
+## 快速开始
+
+当前建议从源码构建；本 README 不提供未经验证的预编译下载包。
 
 ```sh
+git clone https://github.com/kai-wu-cortex/touchbar.git
+cd touchbar
 ./script/build_and_run.sh
 ```
 
-只构建应用包可以运行 `./script/build_and_run.sh --build-only`。默认输出为项目根目录的 `Touch Bar Lab.app`，也可通过 `TOUCH_BAR_LAB_OUTPUT` 指定输出路径。
+开始前，在 Xcode 配置开发签名，确认钥匙串中有 Apple Development 证书。
 
-钥匙串有多个开发签名时，可通过 `TOUCH_BAR_LAB_SIGNING_IDENTITY` 或本地文件 `.signing-identity` 指定证书指纹。可通过 `TOUCH_BAR_LAB_SIGNING_REQUIREMENT` 或本地文件 `.signing-requirement` 固定已有应用的 designated requirement。更新同一应用包时，脚本也会核对现有包的签名要求，以便沿用系统输入授权。
+1. 启动后，从菜单栏选择适合自己的 **布局**。
+2. 按应用中的 **启用点击** 完成 macOS 输入权限授权。
+3. 切回你正在使用的应用，尝试亮度、音量或应用提供的按钮。
+4. 在大小调节中设置宽度、间距和图标大小，选择背景材质。
 
-## USB 投送
-
-用数据线连接运行配套固件的 FoloToy AI Passport。打开设备菜单里的 **TOUCH BAR**，再从 Mac 菜单栏的 **USB 投送** 选择串口。新版固件支持以 30 fps 为目标的流水投送，只传送变化的 RGB565 区域。投送菜单显示最近两秒内由 Passport 确认刷完的画面更新帧率。画面静止时会停止重复刷写。较早的固件会继续使用已有的兼容模式。
-
-运行 Phosphor Passport 配套固件的 Waveshare ESP32-S3-Touch-LCD-3.49
-也使用同一个「USB 投送」菜单。Mac 会自动识别接收端的 640 × 172 横屏，
-按系统按键边界排成适合横屏的行，保留原色、图标、文字和表情分类。
-配套新版固件在板上支持点按和拖动，使用 Mac 已配置的 Touch Bar Lab 输入权限。
-
-`protocol/` 包含 Mac 端构建所需的完整通信协议。Passport 固件在 FoloToy 项目中构建。修改协议时，两个项目中的协议源文件需要同步。
-
-## 测试
+只构建应用包：
 
 ```sh
-mkdir -p .build
-cc -std=c11 -Wall -Wextra -Werror -Iprotocol \
-  tests/test_touchbar_cast.c protocol/touchbar_cast.c -o .build/test_touchbar_cast
-.build/test_touchbar_cast
-cc -std=c11 -Wall -Wextra -Werror -Isrc \
-  tests/test_compact_strip.c src/CompactStrip.c -o .build/test_compact_strip
-.build/test_compact_strip
-xcrun swiftc src/DockLayout.swift tests/test_dock_layout.swift -o .build/test_dock_layout
-.build/test_dock_layout
-xcrun swiftc src/WindowMotion.swift tests/test_window_motion.swift -o .build/test_window_motion
-.build/test_window_motion
-xcrun swiftc src/SideNotchGeometry.swift tests/test_side_notch.swift -o .build/test_side_notch
-.build/test_side_notch
+./script/build_and_run.sh --build-only
+open "Touch Bar Lab.app"
 ```
+
+默认输出为仓库根目录的 `Touch Bar Lab.app`。可用 `TOUCH_BAR_LAB_OUTPUT` 改变输出位置。多证书环境可设置 `TOUCH_BAR_LAB_SIGNING_IDENTITY` 或本地 `.signing-identity`。脚本会校验已有应用的 designated requirement；尽量使用同一个签名身份更新，以减少重新授权。
+
+**不要提交证书私钥、签名配置、访问令牌或设备配对信息。** `.signing-identity`、`.signing-requirement` 和构建产物已被 Git 忽略。
+
+## 投送到 USB 触摸屏
+
+| 接收端 | 协商画布 | 说明 |
+| --- | --- | --- |
+| FoloToy AI Passport | 240 × 320 | 需要兼容的 Touch Bar 接收固件 |
+| Waveshare ESP32-S3-Touch-LCD-3.49 | 640 × 172 横屏 | 需要适配板卡版本的 Phosphor Passport 固件和触控回传支持 |
+
+用 USB 数据线连接设备，在设备中打开 **TOUCH BAR**，再在 Mac 菜单栏的 **USB 投送** 选择串口。Mac 按接收端能力排版，保留原色、文字、图标与系统提供的表情分类。
+
+新版协议只发送变化的 RGB565 区域，接收端完成显示后返回确认。菜单显示最近两秒由设备确认完成的更新帧率；画面静止时减少重复发送，所以低更新帧率不一定代表播放卡顿。旧固件可使用兼容模式。
+
+本仓库包含 [通信协议](protocol/touchbar_cast.h) 和 Mac 端发送实现，**不包含设备固件**。固件需另行构建和刷入；Waveshare V1/V2 接线不同，不要混刷。
+
+## 常见问题
+
+### 没有 Touch Bar 的 MacBook Air 能用吗？
+
+Touch Bar Lab 的目标就是在没有实体 Touch Bar 的 Mac 上提供屏幕内的原生操作栏。是否能用还取决于该 Mac 的 macOS 是否提供可用的 DFR 服务；部署目标不代表已验证全部机型。
+
+### 这是原生 Touch Bar，还是快捷键面板？
+
+它镜像 macOS 生成的 Touch Bar 内容，再把点击和拖动映射回系统。当前应用提供的内容会影响显示。它不是 BetterTouchTool 的功能复刻，也不包含 Touch ID。
+
+### 按钮可以显示，为什么点击无效？
+
+先检查应用提示的输入授权，再确认当前运行的应用签名与已授权版本一致。更新时变更签名身份可能要求重新授权；仅重新编译不一定能解决权限问题。
+
+### 为什么表情面板只有关闭按钮？
+
+表情列表由系统扩展生成，扩展状态或渲染超时可能使原生画面为空。先检查 Mac 原生内容与镜像是否同时缺失，并在反馈中注明前台应用与 macOS 版本。项目不以自制备用表情栏替代系统分类。
+
+### 60 fps 和 30 fps 是保证值吗？
+
+不是。60 fps 是桌面动画的目标，30 fps 是兼容 USB 固件的投送目标。两者取决于系统负载、内容变化、设备和固件。屏幕静止时的更新计数不能当作动画帧率。
+
+### 必须连接 FoloToy 或微雪屏幕吗？
+
+不需要。Mac 桌面 Touch Bar 可独立使用；USB 触摸屏是可选扩展。
+
+## 开发与反馈
+
+主要实现：Swift / AppKit / SwiftUI、Objective-C、C。窗口和菜单在 [`src/main.swift`](src/main.swift)，原生画面与输入在 [`src/DFRMirror.m`](src/DFRMirror.m)，USB 协议在 [`protocol/`](protocol/)。
+
+- [开发与测试命令](docs/DEVELOPMENT.md)
+- [交接记录](HANDOFF.md)（按记录日期阅读，不代表最新版本验收）
+- [提交问题](https://github.com/kai-wu-cortex/touchbar/issues)：请附 macOS 版本、Mac 机型、布局、复现步骤；分享日志前移除个人内容。
+
+## 我的其他作品
+
+同一位开发者的三个工具，分别连接 Mac 桌面控件、移动通信与实体遥控器。
+
+| 软件 | 解决什么问题 | 了解更多 |
+| --- | --- | --- |
+| <img src="docs/assets/airsim-icon.png" width="48" alt="AirSIM 图标" /><br />**AirSIM** | 连接 Android SIM 与 iPhone / Apple Watch，探索跨设备通话、短信与 VoWLAN | [GitHub 项目](https://github.com/kai-wu-cortex/AirSIM) |
+| <img src="docs/assets/remotepilot-icon.png" width="60" alt="RemotePilot 图标" /><br />**RemotePilot** | 把 Siri Remote 变成 Mac 的遥控器，提供原生控制与受支持型号的语音能力 | [官方网站](https://remotepilot.site) · [下载](https://remotepilot.site/download/) |
+
+作者：**小吴 / Kyle** · [GitHub](https://github.com/kai-wu-cortex) · [X @kylewuai](https://x.com/kylewuai) · [小红书「小吴折腾AI」](https://xhslink.com/m/4QniT7kORDD)
+
+如果这些工具帮到了你，欢迎 Star、反馈使用体验，或把项目分享给需要的人。
+
+## 许可与归属
+
+本仓库目前未提供开源许可证。公开可见不等于授予修改、再分发或商业使用许可；需要相关授权请联系作者。Apple、Mac、Touch Bar 和 Siri Remote 等名称归各自权利人所有；本项目为独立开发项目。

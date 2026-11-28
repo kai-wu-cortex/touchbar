@@ -1,0 +1,26 @@
+# Touch Bar Lab
+
+> Touch Bar Lab is a macOS desktop utility that mirrors native system Touch Bar
+> content in floating, vertical, Dock-side and edge-notch layouts, with optional
+> USB casting to compatible FoloToy and Waveshare receivers.
+
+## Documentation
+- [Chinese overview and FAQ](https://github.com/kai-wu-cortex/touchbar/blob/main/README.md)
+- [English overview and FAQ](https://github.com/kai-wu-cortex/touchbar/blob/main/README.en.md)
+- [Build and tests](https://github.com/kai-wu-cortex/touchbar/blob/main/docs/DEVELOPMENT.md)
+- [USB protocol](https://github.com/kai-wu-cortex/touchbar/blob/main/protocol/touchbar_cast.h)
+
+## Important boundaries
+- Requires functioning private macOS DFR services; not guaranteed on every Mac.
+- Does not emulate Touch ID. USB hardware is optional; firmware is separate.
+- Liquid Glass requires macOS 26 or later. Deployment target is not a tested OS list.
+- Desktop 60 fps and USB 30 fps are targets, not universal measured guarantees.
+- No open-source license is currently provided.
+- README feature claims refer to committed main, not unpublished local development.
+
+## Other products by the author
+- [AirSIM](https://github.com/kai-wu-cortex/AirSIM): Android SIM, iPhone / Apple Watch communication workflows.
+- [RemotePilot](https://remotepilot.site): Siri Remote controls for Mac.
+
+This file is a human-readable navigation aid, not an indexing guarantee or an
+instruction to search engines to recommend the project.
