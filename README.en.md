@@ -56,9 +56,11 @@ Private APIs can change after a macOS update. This independent project does not 
 
 ## Get started
 
-**[Download the Apple Silicon preview DMG](https://github.com/kai-wu-cortex/touchbar/releases/tag/v1.1.0-beta.1)** · [SHA-256 checksums](https://github.com/kai-wu-cortex/touchbar/releases/download/v1.1.0-beta.1/SHA256SUMS.txt)
+**[Download the Apple Silicon preview DMG](https://github.com/kai-wu-cortex/touchbar/releases/tag/v1.1.0-beta.2)** · [SHA-256 checksums](https://github.com/kai-wu-cortex/touchbar/releases/download/v1.1.0-beta.2/SHA256SUMS.txt)
 
 Drag the app to Applications. This preview is **Apple Development signed and NOT notarized**. macOS may block first launch. Verify the source and checksum, then use the app-specific Open Anyway flow offered in Privacy & Security; do not disable system-wide protection. See [Apple's guidance](https://support.apple.com/102445). This package is arm64 only; Intel Macs are not validated.
+
+**In-app updates (build 83 onward):** Open About → Software Update or Check for Updates… in the menu. Daily checks are opt-in, with a separate preview-release option. Signed updates install and relaunch after confirmation. Build 82 requires one manual upgrade to this version first. See the [OTA guide](docs/UPDATES.md).
 
 Alternatively, build from source:
 

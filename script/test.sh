@@ -24,4 +24,6 @@ xcrun clang -Iprotocol -c protocol/touchbar_cast.c -o "$work/touchbar_cast.o"
 xcrun clang -Isrc -Iprotocol -fobjc-arc tests/test_vertical_capture.m "$work/DFRMirror.o" "$work/CompactStrip.o" "$work/touchbar_cast.o" \
   -framework AppKit -framework CoreGraphics -framework QuartzCore -framework ImageIO -framework IOKit -o "$work/vertical"
 "$work/vertical"
-printf '\nPASS: 9 host test suites\n'
+xcrun swiftc src/UpdateRelease.swift tests/test_update_release.swift -o "$work/update-release"
+"$work/update-release"
+printf '\nPASS: 10 host test suites\n'

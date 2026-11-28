@@ -42,3 +42,9 @@ The bundle records its Git source revision. The current signing path uses Apple
 Development, not Developer ID, and does not perform or imply notarization.
 Public packages must state that limitation. Keep the running development app's
 signing identity and path unchanged.
+
+## In-app updates (build 83 onward)
+
+See [UPDATES.md](UPDATES.md) for Sparkle signing keys, channel selection and the
+GitHub Release appcast workflow. Older published build 82 needs a manual upgrade
+to receive this feature. The installer is never run silently.

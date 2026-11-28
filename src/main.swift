@@ -784,6 +784,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.delegate = self
         installStatusMenu()
         installApplicationMenu()
+        SoftwareUpdate.shared.start()
         applyLayout()
         window.orderFrontRegardless()
         presentNotchEntrance()
@@ -1469,6 +1470,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let settings = makeMenuItem("设置…", action: #selector(showDashboard))
         settings.keyEquivalent = ","
         menu.addItem(settings)
+        menu.addItem(makeMenuItem("检查更新…", action: #selector(checkForSoftwareUpdates)))
         menu.addItem(.separator())
         visibilityItem = makeMenuItem("显示 Touch Bar", action: #selector(toggleVisibility))
         moveItem = makeMenuItem("移动窗口", action: #selector(toggleMoveMode))
@@ -1616,6 +1618,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let root = NSMenuItem()
         let app = NSMenu(title: "Touch Bar Lab")
         app.addItem(makeMenuItem("关于 Touch Bar Lab", action: #selector(showAbout)))
+        app.addItem(makeMenuItem("检查更新…", action: #selector(checkForSoftwareUpdates)))
         app.addItem(.separator())
         let settings = makeMenuItem("设置…", action: #selector(showDashboard))
         settings.keyEquivalent = ","
@@ -1634,6 +1637,11 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         windowRoot.submenu = windows
         bar.addItem(windowRoot)
         NSApp.mainMenu = bar
+    }
+
+    @objc private func checkForSoftwareUpdates() {
+        showAbout()
+        SoftwareUpdate.shared.check()
     }
 
     @objc private func showAbout() {
@@ -2144,6 +2152,7 @@ final class LabDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        SoftwareUpdate.shared.stop()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         permissionTimer?.invalidate()
         dockTimer?.invalidate()

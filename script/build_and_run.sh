@@ -13,7 +13,7 @@ expected_requirement="${TOUCH_BAR_LAB_SIGNING_REQUIREMENT:-}"
 if [[ -z "$expected_requirement" && -f "$root/.signing-requirement" ]]; then
   expected_requirement="$(<"$root/.signing-requirement")"
 fi
-build_number="${TOUCH_BAR_LAB_BUILD_NUMBER:-82}"
+build_number="${TOUCH_BAR_LAB_BUILD_NUMBER:-83}"
 version="${TOUCH_BAR_LAB_VERSION:-1.1.0}"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "TOUCH_BAR_LAB_VERSION must use major.minor.patch." >&2
@@ -24,6 +24,9 @@ if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
   echo "TOUCH_BAR_LAB_BUILD_NUMBER must be an integer." >&2
   exit 1
 fi
+bash "$root/script/fetch_sparkle.sh"
+sparkle="$work/sparkle-download"
+public_key="$(cat "$root/Resources/Updates/sparkle-public-key.txt")"
 mkdir -p "$work"
 stage="$(mktemp -d "$work/bundle.XXXXXX")"
 trap 'rm -r "$stage"' EXIT
@@ -36,7 +39,8 @@ xcrun clang -mmacosx-version-min=13.0 -c "$protocol/touchbar_cast.c" -o "$work/t
 xcrun clang -mmacosx-version-min=13.0 -O2 -c src/CompactStrip.c -o "$work/CompactStrip.o"
 xcrun clang -mmacosx-version-min=13.0 -I"$protocol" -fobjc-arc -Wno-deprecated-declarations -c src/DFRMirror.m -o "$work/DFRMirror.o"
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -O -Xcc "-I$protocol" -import-objc-header src/DFRMirror.h \
-  src/main.swift src/SettingsDashboard.swift src/AboutDashboard.swift src/DockLayout.swift src/DockSizePanel.swift src/VerticalSizePanel.swift src/WindowMotion.swift src/SideNotchGeometry.swift src/SideNotchHandle.swift src/SideNotchVisibility.swift src/SideNotchMorph.swift src/PassportUSBCast.swift "$work/DFRMirror.o" "$work/CompactStrip.o" "$work/touchbar_cast.o" \
+  src/main.swift src/SettingsDashboard.swift src/AboutDashboard.swift src/SoftwareUpdate.swift src/UpdateRelease.swift src/DockLayout.swift src/DockSizePanel.swift src/VerticalSizePanel.swift src/WindowMotion.swift src/SideNotchGeometry.swift src/SideNotchHandle.swift src/SideNotchVisibility.swift src/SideNotchMorph.swift src/PassportUSBCast.swift "$work/DFRMirror.o" "$work/CompactStrip.o" "$work/touchbar_cast.o" \
+  -F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   -framework AppKit -framework CoreGraphics -framework IOKit \
   -framework ImageIO -framework QuartzCore -framework SwiftUI -o "$work/TouchBarLab"
 cp "$work/TouchBarLab" "$bundle/Contents/MacOS/TouchBarLab"
@@ -53,6 +57,11 @@ cat >"$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$build_number</string>
   <key>TouchBarLabSourceRevision</key><string>$(git rev-parse HEAD)</string>
+  <key>SUPublicEDKey</key><string>$public_key</string>
+  <key>SUEnableAutomaticChecks</key><false/>
+  <key>SUAllowsAutomaticUpdates</key><false/>
+  <key>SUEnableSystemProfiling</key><false/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><false/>
   <key>NSHighResolutionCapable</key><true/>
@@ -64,11 +73,23 @@ designated_requirement() {
 if [[ -z "$expected_requirement" && -d "$app" ]]; then
   expected_requirement="$(designated_requirement "$app")"
 fi
+mkdir -p "$bundle/Contents/Frameworks"
+/usr/bin/ditto "$sparkle/Sparkle.framework" "$bundle/Contents/Frameworks/Sparkle.framework"
+cp "$sparkle/LICENSE" "$bundle/Contents/Resources/Sparkle-LICENSE.txt"
+# Sign nested code inside-out, preserving each helper's upstream entitlements.
+framework="$bundle/Contents/Frameworks/Sparkle.framework"
+for component in "$framework/Versions/B/XPCServices/Downloader.xpc" \
+                 "$framework/Versions/B/XPCServices/Installer.xpc" \
+                 "$framework/Versions/B/Updater.app" \
+                 "$framework/Versions/B/Autoupdate" "$framework"; do
+  /usr/bin/codesign --force --timestamp=none --preserve-metadata=entitlements \
+    --sign "$signing_identity" "$component"
+done
 if ! /usr/bin/codesign --force --timestamp=none --sign "$signing_identity" "$bundle"; then
   echo "Set TOUCH_BAR_LAB_SIGNING_IDENTITY to an Apple Development signing identity." >&2
   exit 1
 fi
-/usr/bin/codesign --verify --strict "$bundle"
+/usr/bin/codesign --verify --deep --strict "$bundle"
 actual_requirement="$(designated_requirement "$bundle")"
 if [[ -z "$actual_requirement" || ( -n "$expected_requirement" && "$actual_requirement" != "$expected_requirement" ) ]]; then
   echo "The selected certificate would change the Touch Bar Lab authorization identity." >&2

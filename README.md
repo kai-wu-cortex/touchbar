@@ -68,9 +68,11 @@
 
 ## 快速开始
 
-**[下载 Apple Silicon 预览版 DMG](https://github.com/kai-wu-cortex/touchbar/releases/tag/v1.1.0-beta.1)** · [SHA-256 校验文件](https://github.com/kai-wu-cortex/touchbar/releases/download/v1.1.0-beta.1/SHA256SUMS.txt)
+**[下载 Apple Silicon 预览版 DMG](https://github.com/kai-wu-cortex/touchbar/releases/tag/v1.1.0-beta.2)** · [SHA-256 校验文件](https://github.com/kai-wu-cortex/touchbar/releases/download/v1.1.0-beta.2/SHA256SUMS.txt)
 
 DMG 内将应用拖到 Applications 后打开。此包使用 **Apple Development 签名，未经 Apple 公证**，首次运行可能被 macOS 阻止。确认来源及校验值后，按照系统“隐私与安全性”中针对该应用提供的“仍要打开”流程操作；不要关闭全局安全保护。详见 [Apple 官方说明](https://support.apple.com/102445)。此预览包仅提供 arm64，未验证 Intel Mac。
+
+**应用内更新（构建 83 起）：** 在“关于本软件 → 软件更新”或菜单“检查更新…”中获取新版本，可开启每天自动检查及预览版通道。更新包经过签名校验，确认后安装并重启。旧构建 82 需先手动安装本版一次。详见 [OTA 更新说明](docs/UPDATES.md)。
 
 也可以从源码构建：
 

@@ -4,24 +4,24 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 version="${TOUCH_BAR_LAB_VERSION:-1.1.0}"
-build="${TOUCH_BAR_LAB_BUILD_NUMBER:-82}"
+build="${TOUCH_BAR_LAB_BUILD_NUMBER:-83}"
 arch="$(uname -m)"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$build" =~ ^[0-9]+$ ]]; then
   echo "Invalid version or build number." >&2; exit 1
 fi
 # Restrict this check to release inputs; unrelated design drafts can remain local.
-inputs=(src protocol script Resources/About DesignAssets/AppIcon)
+inputs=(src protocol script Resources/About Resources/Updates DesignAssets/AppIcon)
 git diff --quiet HEAD -- "${inputs[@]}" || { echo "Commit release inputs first." >&2; exit 1; }
 if [[ -n "$(git ls-files --others --exclude-standard -- "${inputs[@]}")" ]]; then
   echo "Untracked release inputs must be committed first." >&2; exit 1
 fi
 mkdir -p "$root/dist"
-output="$root/dist/TouchBarLab-$version-preview-$arch.dmg"
+output="$root/dist/TouchBarLab-$version-build$build-preview-$arch.dmg"
 if [[ -e "$output" ]]; then echo "Refusing to overwrite $output" >&2; exit 1; fi
 app="$root/dist/app/Touch Bar Lab.app"
 TOUCH_BAR_LAB_OUTPUT="$app" TOUCH_BAR_LAB_VERSION="$version" TOUCH_BAR_LAB_BUILD_NUMBER="$build" \
   "$root/script/build_and_run.sh" --build-only
-/usr/bin/codesign --verify --strict "$app"
+/usr/bin/codesign --verify --deep --strict "$app"
 stage="$(mktemp -d "$root/.build/dmg.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 /usr/bin/ditto "$app" "$stage/Touch Bar Lab.app"

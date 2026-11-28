@@ -18,6 +18,8 @@
 - No open-source license is currently provided.
 - The arm64 preview DMG is Apple Development signed and not notarized.
 - Native settings, About and notch auto-hide are included in the preview source.
+- Build 83 adds signed in-app updates via Sparkle; build 82 requires one manual upgrade.
+- Automatic daily update checks are opt-in; installation requires confirmation.
 
 ## Other products by the author
 - [AirSIM](https://github.com/kai-wu-cortex/AirSIM): Android SIM, iPhone / Apple Watch communication workflows.

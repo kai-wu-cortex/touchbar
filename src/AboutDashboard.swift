@@ -75,6 +75,7 @@ struct AboutDashboard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
             introduction
+            SoftwareUpdateCard()
             contacts
             recommendations
             support
